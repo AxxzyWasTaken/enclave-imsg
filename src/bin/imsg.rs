@@ -40,7 +40,7 @@ use imsg::messages::{
 use imsg::nac::{NacProvider, PureRustNacProvider};
 use imsg::ngm::NgmIdentity;
 use imsg::store::{LocalStore, StoredMessage};
-use imsg::{msgtext, pcs, pcs_zone};
+use imsg::{cloud_records, msgtext, pcs_zone};
 use rand::RngCore;
 use serde_json::json;
 use std::collections::HashMap;
@@ -480,7 +480,7 @@ impl Msg {
 struct Reader {
     ck: CloudKitClient,
     ani: Box<dyn AnisetteProvider>,
-    record_key: Vec<u8>,
+    zone_ctx: cloud_records::ZoneDecryptionContext,
     owner: String,
 }
 
@@ -511,25 +511,14 @@ fn open_reader(dir: &Path) -> Result<Reader> {
             key_path, e
         ))
     })?;
-    let (_pubx, svc_priv) = pcs_zone::parse_pcs_private_key(&raw)?;
+    let svc_privs = cloud_records::parse_service_private_keys(&raw)?;
     let owner = ck.owner_id();
     let zone_obj = ck.fetch_zone(&mut *ani, MSG_ZONE, &owner)?;
-    let zone_pi = zone_obj
-        .protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .ok_or_else(|| IMessageError::CloudKit("no zone protection".into()))?;
-    let (_zm, zone_priv) = pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
-    let record_key = zone_obj
-        .record_protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .and_then(|der| pcs_zone::unwrap_record(&der, &zone_priv).ok())
-        .ok_or_else(|| IMessageError::CloudKit("no record template key".into()))?;
+    let zone_ctx = cloud_records::unwrap_zone_context(&zone_obj, MSG_ZONE, &svc_privs)?;
     Ok(Reader {
         ck,
         ani,
-        record_key,
+        zone_ctx,
         owner,
     })
 }
@@ -551,33 +540,21 @@ impl Reader {
         let mut out = Vec::new();
         for c in &page.changes {
             let Some(rec) = &c.record else { continue };
-            let name = rec
-                .record_identifier
-                .as_ref()
-                .and_then(|ri| ri.value.as_ref())
-                .and_then(|v| v.name.clone())
-                .unwrap_or_default();
+            let decrypted =
+                cloud_records::decrypt_record_fields_with_context(rec, &self.zone_ctx)?;
+            let name = decrypted.record_name.clone();
             let mut m = Msg {
                 record: name.clone(),
                 ..Default::default()
             };
             let mut decrypted_fields: Vec<(String, Vec<u8>)> = Vec::new();
-            for f in &rec.record_field {
-                let fname = f
-                    .identifier
-                    .as_ref()
-                    .and_then(|i| i.name.clone())
-                    .unwrap_or_default();
-                let Some(v) = &f.value else { continue };
-                let Some(ct) = &v.bytes_value else { continue };
-                if v.is_encrypted == Some(true) {
-                    let aad = format!("{}-{}-{}", MSG_ZONE, name, fname);
-                    if let Ok(pt) = pcs::decrypt(&self.record_key, ct, aad.as_bytes()) {
-                        m.add(&fname, &pt);
-                        decrypted_fields.push((fname, pt));
-                    }
-                } else {
-                    decrypted_fields.push((fname, ct.clone()));
+            for (fname, pt) in decrypted.fields {
+                m.add(&fname, &pt);
+                decrypted_fields.push((fname, pt));
+            }
+            for (fname, val) in decrypted.unencrypted_fields {
+                if let cloud_records::UnencryptedFieldValue::Bytes(ct) = val {
+                    decrypted_fields.push((fname, ct));
                 }
             }
             if m.text.is_none() || m.guid.is_none() || m.sender.is_none() || m.chat.is_none() {
@@ -3986,27 +3963,17 @@ fn cmd_attachment(
     let raw = std::fs::read(&key_path).map_err(|e| {
         IMessageError::CloudKit(format!("PCS Messages3 key at {}: {}", key_path, e))
     })?;
-    let (_pubx, svc_priv) = pcs_zone::parse_pcs_private_key(&raw)?;
+    let svc_privs = cloud_records::parse_service_private_keys(&raw)?;
     let owner = ck.owner_id();
     let zone_obj = ck.fetch_zone(&mut *ani, zone_name, &owner)?;
-    let zone_pi = zone_obj
-        .protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .ok_or_else(|| IMessageError::CloudKit("no zone protection".into()))?;
-    let (_zm, zone_priv) = pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
-    let record_key = zone_obj
-        .record_protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .and_then(|der| pcs_zone::unwrap_record(&der, &zone_priv).ok())
-        .ok_or_else(|| IMessageError::CloudKit("no record template key".into()))?;
+    let zone_ctx = cloud_records::unwrap_zone_context(&zone_obj, zone_name, &svc_privs)?;
+    let record_keys = zone_ctx.zone_field_keys();
     let agent = imsg::mmcs::mmcs_agent();
-    let (fname, plaintext) = imsg::mmcs::download_record_asset(
+    let (fname, plaintext) = imsg::mmcs::download_record_asset_with_keys(
         &agent,
         &ck,
         &mut *ani,
-        &record_key,
+        &record_keys,
         zone_name,
         &owner,
         record_name,
