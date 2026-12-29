@@ -345,8 +345,12 @@ fn check_response_result(resp: &ckdp::ResponseOperation) -> Result<()> {
         let desc = err
             .and_then(|e| e.error_description.as_deref())
             .unwrap_or("unknown CloudKit error");
+        let retry_hint = err
+            .and_then(|e| e.retry_after_seconds)
+            .map(|s| format!(", retry_after={s}s"))
+            .unwrap_or_default();
         return Err(IMessageError::CloudKit(format!(
-            "CloudKit RPC error (code={code}, key={key}): {desc}"
+            "CloudKit RPC error (code={code}, key={key}{retry_hint}): {desc}"
         )));
     }
     Ok(())

@@ -52,6 +52,7 @@ use aes_gcm::{AesGcm, KeyInit};
 use aes_gcm::aead::generic_array::typenum::U16;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use crate::error::{IMessageError, Result};
 
@@ -75,7 +76,13 @@ fn env_err(msg: impl Into<String>) -> IMessageError {
 /// NIST SP800-108 counter-mode HMAC KDF (ccnistkdf_ctr_hmac with SHA-256).
 /// Output block i: HMAC-SHA256(key, i_be32 || label || 0x00 || context || L_be32).
 pub fn nist_ctr_kdf_sha256(key: &[u8], label: &[u8], context: &[u8], out_len: usize) -> Vec<u8> {
-    let l_bits = (out_len as u32) * 8;
+    if out_len == 0 {
+        return Vec::new();
+    }
+    let l_bits = u32::try_from(out_len)
+        .ok()
+        .and_then(|n| n.checked_mul(8))
+        .expect("SP 800-108 output bit length fits in u32");
     let mut out = Vec::with_capacity(out_len);
     let mut i: u32 = 1;
     while out.len() < out_len {
@@ -86,7 +93,7 @@ pub fn nist_ctr_kdf_sha256(key: &[u8], label: &[u8], context: &[u8], out_len: us
         h.update(context);
         h.update(&l_bits.to_be_bytes());
         out.extend_from_slice(&h.finalize().into_bytes());
-        i += 1;
+        i = i.checked_add(1).expect("SP 800-108 counter overflow");
     }
     out.truncate(out_len);
     out
@@ -139,17 +146,21 @@ pub fn encryption_key_from_seed(seed: &[u8], key_id4: &[u8]) -> Vec<u8> {
 
 /// Full envelope decrypt: shareProtection master key + blob -> payload.
 pub fn envelope_decrypt(master_key: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
+    if master_key.is_empty() {
+        return Err(env_err("empty master key"));
+    }
     let env = parse_envelope(blob)?;
-    let siv_key = siv_key_from_master_key(master_key, env.key_id4);
+    let siv_key = Zeroizing::new(siv_key_from_master_key(master_key, env.key_id4));
     // seed: the wrapped key is inside the envelope ciphertext... The envelope's
     // own wrapped-key field is the blob's ciphertext region for the SEED
     // envelope; for the V2 manifest blob the seed is the SIV-decrypted payload of the
     // OUTER envelope. Callers that need the two-level form should use
     // envelope_decrypt_seed below.
-    let enc_key = encryption_key_from_seed(&siv_key, env.key_id4);
+    let enc_key = Zeroizing::new(encryption_key_from_seed(&siv_key, env.key_id4));
     let cipher = AesGcm::<Aes256, U16>::new_from_slice(&enc_key)
         .map_err(|e| env_err(format!("gcm key: {e}")))?;
-    let mut full = env.ciphertext.to_vec();
+    let mut full = Vec::with_capacity(env.ciphertext.len() + env.tag.len());
+    full.extend_from_slice(env.ciphertext);
     full.extend_from_slice(env.tag);
     let pt = cipher
         .decrypt(Nonce::<AesGcm<Aes256, U16>>::from_slice(env.iv), aes_gcm::aead::Payload {
@@ -160,10 +171,33 @@ pub fn envelope_decrypt(master_key: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
     Ok(pt)
 }
 
+/// Try [`envelope_decrypt`] across multiple candidate master keys (for rotated
+/// zone/record keys), failing closed if none authenticate the envelope.
+pub fn envelope_decrypt_with_keys(candidate_master_keys: &[Vec<u8>], blob: &[u8]) -> Result<Vec<u8>> {
+    if candidate_master_keys.is_empty() {
+        return Err(env_err("no candidate master keys"));
+    }
+    let _ = parse_envelope(blob)?;
+    let mut last_err = None;
+    for key in candidate_master_keys {
+        if key.is_empty() {
+            continue;
+        }
+        match envelope_decrypt(key, blob) {
+            Ok(pt) => return Ok(pt),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| env_err("GCM decrypt failed for all candidate keys")))
+}
+
 /// The two-level form used by the V2 manifest asset blob: the OUTER envelope's
 /// plaintext is itself an inner envelope whose wrapped key decrypts to the
 /// seed via AES-SIV (ccaes_siv_decrypt_mode, RFC 5297).
 pub fn envelope_decrypt_seed(master_key: &[u8], inner_envelope: &[u8]) -> Result<Vec<u8>> {
+    if master_key.is_empty() {
+        return Err(env_err("empty master key"));
+    }
     if inner_envelope.len() < 5 + 16 {
         return Err(env_err(format!(
             "inner envelope too short ({})",
@@ -175,6 +209,28 @@ pub fn envelope_decrypt_seed(master_key: &[u8], inner_envelope: &[u8]) -> Result
     // The 5-byte [ver][key_id4] header is NOT part of the SIV payload.
     siv.decrypt(&inner_envelope[5..])
         .map_err(|e| env_err(format!("seed SIV decrypt: {e}")))
+}
+
+/// Try [`envelope_decrypt_seed`] across multiple candidate master keys, failing
+/// closed if none authenticate the SIV inner envelope.
+pub fn envelope_decrypt_seed_with_keys(
+    candidate_master_keys: &[Vec<u8>],
+    inner_envelope: &[u8],
+) -> Result<Vec<u8>> {
+    if candidate_master_keys.is_empty() {
+        return Err(env_err("no candidate master keys"));
+    }
+    let mut last_err = None;
+    for key in candidate_master_keys {
+        if key.is_empty() {
+            continue;
+        }
+        match envelope_decrypt_seed(key, inner_envelope) {
+            Ok(pt) => return Ok(pt),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| env_err("seed SIV decrypt failed for all candidate keys")))
 }
 
 #[cfg(test)]
@@ -244,5 +300,22 @@ mod tests {
         assert_eq!(pt2, payload, "direct gcm");
         let recovered = envelope_decrypt(&master, &blob).unwrap();
         assert_eq!(recovered, payload);
+
+        // Multi-key fallback matches non-first candidate and rejects wrong keys.
+        let pool = vec![vec![0x11u8; 32], master.to_vec()];
+        assert_eq!(envelope_decrypt_with_keys(&pool, &blob).unwrap(), payload);
+        assert!(envelope_decrypt_with_keys(&[vec![0x11u8; 32]], &blob).is_err());
+
+        // Inner seed SIV unwrap across multiple candidate keys.
+        let siv = crate::keychain::SivKey(siv_key64_from_master_key(&master, &key_id4));
+        let seed_ct = siv.encrypt(b"seed-secret-32-bytes").unwrap();
+        let mut inner = vec![3u8];
+        inner.extend_from_slice(&key_id4);
+        inner.extend_from_slice(&seed_ct);
+        assert_eq!(
+            envelope_decrypt_seed_with_keys(&pool, &inner).unwrap(),
+            b"seed-secret-32-bytes"
+        );
+        assert!(envelope_decrypt_seed_with_keys(&[vec![0x11u8; 32]], &inner).is_err());
     }
 }

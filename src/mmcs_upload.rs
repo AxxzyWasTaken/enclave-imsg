@@ -15,8 +15,9 @@
 use crate::apns::Courier;
 use crate::error::{IMessageError, Result};
 use crate::mmcs::{
-    aes256_ctr_crypt, build_container_url, encrypt_v2_chunk, encrypt_v2_manifest, random_uuid_v4,
-    read_bounded, validate_apple_mmcs_url, validate_path_segment, MAX_MMCS_META_BYTES,
+    aes256_ctr_crypt, build_container_url, call_with_retry, encrypt_v2_chunk, encrypt_v2_manifest,
+    random_uuid_v4, read_bounded, validate_apple_mmcs_url, validate_path_segment,
+    MAX_MMCS_DOWNLOAD_BYTES, MAX_MMCS_META_BYTES,
 };
 use crate::mmcs_proto;
 use prost::Message;
@@ -202,6 +203,12 @@ pub fn prepare_attachment_v2(
     plaintext: &[u8],
     manifest_key: [u8; 32],
 ) -> Result<PreparedV2Attachment> {
+    if plaintext.len() > MAX_MMCS_DOWNLOAD_BYTES {
+        return Err(IMessageError::Protocol(format!(
+            "MMCS V2 attachment size {} exceeds limit {MAX_MMCS_DOWNLOAD_BYTES}",
+            plaintext.len()
+        )));
+    }
     let mut chunks = Vec::new();
     let mut manifest_entries = Vec::new();
 
@@ -517,6 +524,11 @@ where
         let mut payload = Vec::new();
         for cid in &target.chunks {
             let chunk_bytes = resolve_chunk(cid)?;
+            if payload.len().saturating_add(chunk_bytes.len()) > MAX_MMCS_DOWNLOAD_BYTES {
+                return Err(IMessageError::Protocol(
+                    "MMCS upload target payload exceeds size limit".into(),
+                ));
+            }
             payload.extend_from_slice(chunk_bytes);
         }
 
@@ -539,27 +551,26 @@ where
         } else {
             http_req.method.as_str()
         };
-        let mut req = agent
-            .request(method, &target_url)
-            .set("User-Agent", &cfg.user_agent)
-            .set("X-Apple-Request-UUID", &random_uuid_v4());
-        for h in &http_req.headers {
-            if h.name.is_empty()
-                || h.name.eq_ignore_ascii_case("host")
-                || (edge && h.name.eq_ignore_ascii_case("content-length"))
-                || h.name.contains('\r')
-                || h.name.contains('\n')
-                || h.value.contains('\r')
-                || h.value.contains('\n')
-            {
-                continue;
+        let put_resp = call_with_retry("MMCS chunk PUT", || {
+            let mut req = agent
+                .request(method, &target_url)
+                .set("User-Agent", &cfg.user_agent)
+                .set("X-Apple-Request-UUID", &random_uuid_v4());
+            for h in &http_req.headers {
+                if h.name.is_empty()
+                    || h.name.eq_ignore_ascii_case("host")
+                    || (edge && h.name.eq_ignore_ascii_case("content-length"))
+                    || h.name.contains('\r')
+                    || h.name.contains('\n')
+                    || h.value.contains('\r')
+                    || h.value.contains('\n')
+                {
+                    continue;
+                }
+                req = req.set(&h.name, &h.value);
             }
-            req = req.set(&h.name, &h.value);
-        }
-
-        let put_resp = req
-            .send_bytes(&payload)
-            .map_err(|e| IMessageError::Network(format!("MMCS chunk PUT: {e}")))?;
+            req.send_bytes(&payload)
+        })?;
         let status = put_resp.status() as u32;
         let etag = put_resp.header("ETag").map(str::to_owned);
         let edge_hdr = put_resp.header("x-apple-edge-info").map(str::to_owned);
@@ -598,28 +609,29 @@ where
         .encode_to_vec();
 
         let put_auth = format!("{} {} {}", target.auth_part1, payload.len(), target.auth_part2);
-        let comp_resp = agent
-            .post(&put_complete_url)
-            .set("Content-Type", "application/vnd.com.apple.me.ubchunk+protobuf")
-            .set("Accept", "application/vnd.com.apple.me.ubchunk+protobuf")
-            .set("X-Apple-Request-UUID", &random_uuid_v4())
-            .set("X-Apple-mme-dsid", mmcs_owner)
-            .set("X-Apple-mmcs-Proto-Version", "5.0")
-            .set("X-Apple-mmcs-Plist-Version", "v1.0")
-            .set(
-                "X-Apple-mmcs-Plist-Sha256",
-                "fvj0Y/Ybu1pq0r4NxXw3eP51exujUkEAd7LllbkTdK8=",
-            )
-            .set("X-MMe-Client-Info", &cfg.mme_client_info)
-            .set(
-                "X-Apple-mmcs-DataClass",
-                "com.apple.Dataclass.Messenger",
-            )
-            .set("X-Apple-mmcs-Auth", &put_auth)
-            .set("Accept-Language", "en-us")
-            .set("User-Agent", &cfg.user_agent)
-            .send_bytes(&confirm_body)
-            .map_err(|e| IMessageError::Network(format!("MMCS putComplete: {e}")))?;
+        let comp_resp = call_with_retry("MMCS putComplete", || {
+            agent
+                .post(&put_complete_url)
+                .set("Content-Type", "application/vnd.com.apple.me.ubchunk+protobuf")
+                .set("Accept", "application/vnd.com.apple.me.ubchunk+protobuf")
+                .set("X-Apple-Request-UUID", &random_uuid_v4())
+                .set("X-Apple-mme-dsid", mmcs_owner)
+                .set("X-Apple-mmcs-Proto-Version", "5.0")
+                .set("X-Apple-mmcs-Plist-Version", "v1.0")
+                .set(
+                    "X-Apple-mmcs-Plist-Sha256",
+                    "fvj0Y/Ybu1pq0r4NxXw3eP51exujUkEAd7LllbkTdK8=",
+                )
+                .set("X-MMe-Client-Info", &cfg.mme_client_info)
+                .set(
+                    "X-Apple-mmcs-DataClass",
+                    "com.apple.Dataclass.Messenger",
+                )
+                .set("X-Apple-mmcs-Auth", &put_auth)
+                .set("Accept-Language", "en-us")
+                .set("User-Agent", &cfg.user_agent)
+                .send_bytes(&confirm_body)
+        })?;
 
         let comp_raw = read_bounded(comp_resp, MAX_MMCS_META_BYTES)?;
         if let Ok(pcr) = mmcs_proto::PutCompleteResponse::decode(comp_raw.as_slice()) {
@@ -729,28 +741,29 @@ where
     let auth_header = format!("{sig_hex} {auth_token}");
     let body = auth_put.encode_to_vec();
 
-    let resp = agent
-        .post(&auth_put_url)
-        .set("Content-Type", "application/vnd.com.apple.me.ubchunk+protobuf")
-        .set("Accept", "application/vnd.com.apple.me.ubchunk+protobuf")
-        .set("X-Apple-Request-UUID", &random_uuid_v4())
-        .set("X-Apple-mme-dsid", mmcs_owner)
-        .set("X-Apple-mmcs-Proto-Version", "5.0")
-        .set("X-Apple-mmcs-Plist-Version", "v1.0")
-        .set(
-            "X-Apple-mmcs-Plist-Sha256",
-            "fvj0Y/Ybu1pq0r4NxXw3eP51exujUkEAd7LllbkTdK8=",
-        )
-        .set("X-MMe-Client-Info", &cfg.mme_client_info)
-        .set(
-            "X-Apple-mmcs-DataClass",
-            "com.apple.Dataclass.Messenger",
-        )
-        .set("X-Apple-mmcs-Auth", &auth_header)
-        .set("Accept-Language", "en-us")
-        .set("User-Agent", &cfg.user_agent)
-        .send_bytes(&body)
-        .map_err(|e| IMessageError::Network(format!("MMCS authorizePut: {e}")))?;
+    let resp = call_with_retry("MMCS authorizePut", || {
+        agent
+            .post(&auth_put_url)
+            .set("Content-Type", "application/vnd.com.apple.me.ubchunk+protobuf")
+            .set("Accept", "application/vnd.com.apple.me.ubchunk+protobuf")
+            .set("X-Apple-Request-UUID", &random_uuid_v4())
+            .set("X-Apple-mme-dsid", mmcs_owner)
+            .set("X-Apple-mmcs-Proto-Version", "5.0")
+            .set("X-Apple-mmcs-Plist-Version", "v1.0")
+            .set(
+                "X-Apple-mmcs-Plist-Sha256",
+                "fvj0Y/Ybu1pq0r4NxXw3eP51exujUkEAd7LllbkTdK8=",
+            )
+            .set("X-MMe-Client-Info", &cfg.mme_client_info)
+            .set(
+                "X-Apple-mmcs-DataClass",
+                "com.apple.Dataclass.Messenger",
+            )
+            .set("X-Apple-mmcs-Auth", &auth_header)
+            .set("Accept-Language", "en-us")
+            .set("User-Agent", &cfg.user_agent)
+            .send_bytes(&body)
+    })?;
 
     let raw = read_bounded(resp, MAX_MMCS_META_BYTES)?;
     let auth_resp = mmcs_proto::AuthorizePutResponse::decode(raw.as_slice())
@@ -994,13 +1007,51 @@ pub fn upload_attachment_v2(
 // Image Dimension Parser (PNG, JPEG, GIF, HEIC / ISOBMFF)
 // ---------------------------------------------------------------------------
 
-/// Parse `(width, height)` pixel dimensions from PNG, JPEG, GIF, or HEIC/ISOBMFF
-/// image bytes without external image crates.
+/// Parse `(width, height)` pixel dimensions from PNG, JPEG, GIF, WebP, or
+/// HEIC/ISOBMFF image bytes without external image crates.
 pub fn parse_image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     parse_png_dimensions(data)
         .or_else(|| parse_gif_dimensions(data))
+        .or_else(|| parse_webp_dimensions(data))
         .or_else(|| parse_jpeg_dimensions(data))
         .or_else(|| parse_heic_dimensions(data))
+}
+
+fn parse_webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 30 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    let chunk = &data[12..16];
+    let (w, h) = match chunk {
+        b"VP8 " => {
+            if data.get(23..26) != Some(&[0x9d, 0x01, 0x2a]) {
+                return None;
+            }
+            let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3fff) as u32;
+            let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3fff) as u32;
+            (w, h)
+        }
+        b"VP8L" => {
+            if data.len() < 25 || data[20] != 0x2f {
+                return None;
+            }
+            let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
+            let w = (bits & 0x3fff) + 1;
+            let h = ((bits >> 14) & 0x3fff) + 1;
+            (w, h)
+        }
+        b"VP8X" => {
+            let w = (u32::from_le_bytes([data[24], data[25], data[26], 0])) + 1;
+            let h = (u32::from_le_bytes([data[27], data[28], data[29], 0])) + 1;
+            (w, h)
+        }
+        _ => return None,
+    };
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
 }
 
 fn parse_png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
@@ -1084,14 +1135,14 @@ fn iter_isobmff_boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut pos = 0usize;
     let mut count = 0usize;
     std::iter::from_fn(move || {
-        if count >= 256 || pos + 8 > data.len() {
+        if count >= 256 || data.len().saturating_sub(pos) < 8 {
             return None;
         }
         count += 1;
         let size32 = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
         let box_type: [u8; 4] = data[pos + 4..pos + 8].try_into().ok()?;
         let (hdr_len, total_len) = if size32 == 1 {
-            if pos + 16 > data.len() {
+            if data.len().saturating_sub(pos) < 16 {
                 return None;
             }
             let ext = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().ok()?);
@@ -1307,5 +1358,156 @@ mod tests {
         assert_eq!(parse_image_dimensions(b""), None);
         assert_eq!(parse_image_dimensions(b"not an image"), None);
         assert_eq!(parse_image_dimensions(&jpg[..6]), None);
+
+        // WebP VP8X (640x480)
+        let mut webp = b"RIFF\x20\x00\x00\x00WEBPVP8X".to_vec();
+        webp.extend_from_slice(&[0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // chunk size + flags/reserved
+        webp.extend_from_slice(&[0x7f, 0x02, 0x00]); // 640 - 1 = 639 (0x00027f)
+        webp.extend_from_slice(&[0xdf, 0x01, 0x00]); // 480 - 1 = 479 (0x0001df)
+        assert_eq!(parse_image_dimensions(&webp), Some((640, 480)));
+
+        // Crafted ISOBMFF extended-size overflow & truncated JPEG SOF must not panic
+        let crafted_iso = [
+            0x00, 0x00, 0x00, 0x01, b'f', b't', b'y', b'p', 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff,
+        ];
+        assert_eq!(parse_image_dimensions(&crafted_iso), None);
+        assert_eq!(parse_image_dimensions(&[0xff, 0xd8, 0xff, 0xc0, 0x00, 0x03, 0x08]), None);
+
+        // Empty plaintext preparation is panic-free
+        let empty_v1 = prepare_attachment(b"", [0x11; 32]);
+        assert_eq!(empty_v1.size, 0);
+        assert!(empty_v1.chunks.is_empty());
+        let empty_v2 = prepare_attachment_v2(b"", [0x22; 32]).unwrap();
+        assert_eq!(empty_v2.size, 0);
+        assert!(empty_v2.chunks.is_empty());
+    }
+
+    #[test]
+    fn upload_retries_transient_503_on_chunk_put_and_succeeds() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let prepared = prepare_attachment(b"retryable upload payload", [0x33; 32]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let put_attempts = Arc::new(AtomicUsize::new(0));
+        let put_attempts_srv = Arc::clone(&put_attempts);
+
+        let auth_put_resp = mmcs_proto::AuthorizePutResponse {
+            targets: vec![mmcs_proto::authorize_put_response::UploadTarget {
+                request: Some(mmcs_proto::HttpRequest {
+                    domain: "127.0.0.1".into(),
+                    port: addr.port() as u32,
+                    method: "PUT".into(),
+                    path: "/chunk".into(),
+                    scheme: "http".into(),
+                    headers: vec![],
+                    ..Default::default()
+                }),
+                chunks: vec![mmcs_proto::authorize_put_response::upload_target::ChunkIdentifier {
+                    chunk_id: Some(prepared.chunks[0].sig.clone()),
+                    ..Default::default()
+                }],
+                auth_part1: "a1".into(),
+                auth_part2: "a2".into(),
+            }],
+            flags: 0,
+            confirm_data: Some(vec![1, 2, 3]),
+            current_states: vec![],
+        }
+        .encode_to_vec();
+
+        let put_complete_resp = mmcs_proto::PutCompleteResponse {
+            finished: vec![mmcs_proto::put_complete_response::FinishedObject {
+                signature: prepared.file_sig.clone(),
+                receipt: "RCPT-RETRY-OK".into(),
+            }],
+        }
+        .encode_to_vec();
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break req_buf.len();
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&req_buf[..header_end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while req_buf.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+
+                if head.contains("POST /OWNER/authorizePut") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        auth_put_resp.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&auth_put_resp);
+                } else if head.contains("PUT /chunk") {
+                    let attempt = put_attempts_srv.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nETag: \"e1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                } else if head.contains("POST /OWNER/putComplete") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        put_complete_resp.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&put_complete_resp);
+                }
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let cfg = MmcsConfig {
+            allow_insecure_http: true,
+            ..Default::default()
+        };
+        let uploaded = upload_attachment_with_token(
+            &agent,
+            &cfg,
+            &prepared,
+            &format!("http://{addr}"),
+            "OWNER",
+            "tok-1",
+        )
+        .unwrap();
+        assert_eq!(uploaded.receipt.as_deref(), Some("RCPT-RETRY-OK"));
+        assert_eq!(put_attempts.load(Ordering::SeqCst), 2);
+        handle.join().unwrap();
     }
 }

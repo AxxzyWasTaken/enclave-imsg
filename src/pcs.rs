@@ -138,6 +138,27 @@ pub fn key_id(master_key: &[u8]) -> Vec<u8> {
     kdf_ctr_hmac(master_key, LABEL_MASTER_KEY_ID, b"", 20)
 }
 
+/// Derive the 2-byte PCS v3 header key-ID prefix (`key_id(master_key)[0..2]`).
+pub fn key_id_prefix(master_key: &[u8]) -> [u8; 2] {
+    let kid = key_id(master_key);
+    [kid[0], kid[1]]
+}
+
+/// Extract `(keyid1 (2 B), keyid2 (len B))` from a syntactically valid PCS v3
+/// ciphertext header, returning `None` if version or length framing is invalid.
+pub fn header_key_id(ciphertext: &[u8]) -> Option<(&[u8], &[u8])> {
+    if ciphertext.len() < 4 || ciphertext[0] != PCS_V3_VERSION {
+        return None;
+    }
+    let id_len = ciphertext[3] as usize;
+    let header_len = 4usize.checked_add(id_len)?;
+    let min_len = header_len.checked_add(PCS_V3_IV_LEN + PCS_V3_TAG_LEN)?;
+    if ciphertext.len() < min_len {
+        return None;
+    }
+    Some((&ciphertext[1..3], &ciphertext[4..header_len]))
+}
+
 /// Derive the 16-byte AES-128-GCM field encryption key from a PCS master/record key.
 pub fn derive_encryption_key(master_key: &[u8]) -> Zeroizing<[u8; 16]> {
     let raw = Zeroizing::new(kdf_ctr_hmac(master_key, LABEL_ENCRYPTION_KEY, b"", 16));
@@ -288,6 +309,64 @@ pub fn asset_context_aad(
     format!("{zone_name}-{record_name}-{field_name}-{fsig}-{rsig}")
 }
 
+/// Decrypt a PCS v3 ciphertext against a pool of candidate master/field keys
+/// (for example current + prior generation keys across PCS key rotations).
+///
+/// Checks keys whose derived `PCSMasterKeyID` matches the ciphertext header's
+/// key-ID hint first, then falls back across any remaining unique candidates.
+/// Fails closed if no candidate authenticates the GCM tag.
+pub fn decrypt_with_keys(
+    candidate_keys: &[Vec<u8>],
+    ciphertext: &[u8],
+    field_tag: &[u8],
+) -> Result<Vec<u8>> {
+    if candidate_keys.is_empty() {
+        return Err(IMessageError::Crypto(
+            "no candidate PCS keys provided for decryption".into(),
+        ));
+    }
+    let Some((kid1, kid2)) = header_key_id(ciphertext) else {
+        // Delegate to `decrypt` for precise framing error reporting.
+        return decrypt(&candidate_keys[0], ciphertext, field_tag);
+    };
+
+    let mut tried = vec![false; candidate_keys.len()];
+    let mut last_err: Option<IMessageError> = None;
+
+    // Pass 1: keys matching the PCS v3 header key-ID hint.
+    for (idx, key) in candidate_keys.iter().enumerate() {
+        if key.is_empty() {
+            tried[idx] = true;
+            continue;
+        }
+        let full_id = key_id(key);
+        let id1_match = full_id.len() >= 2 && &full_id[..2] == kid1;
+        let id2_match = !kid2.is_empty() && kid2.len() <= full_id.len() && &full_id[..kid2.len()] == kid2;
+        if id1_match || id2_match {
+            tried[idx] = true;
+            match decrypt(key, ciphertext, field_tag) {
+                Ok(pt) => return Ok(pt),
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+
+    // Pass 2: fallback across remaining candidate keys (handles truncated/non-standard hints).
+    for (idx, key) in candidate_keys.iter().enumerate() {
+        if tried[idx] || key.is_empty() {
+            continue;
+        }
+        match decrypt(key, ciphertext, field_tag) {
+            Ok(pt) => return Ok(pt),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        IMessageError::Crypto("PCS v3 AES-128-GCM authentication failed for all candidate keys".into())
+    }))
+}
+
 /// Unwrap a PCS v3 wrapped CloudKit asset key (`asset.protection_info`, 62 bytes for a
 /// 32-byte `PCSMMCS2` manifest key) using `record_key` and `CKDWrappingContext` AAD.
 pub fn unwrap_asset_key(
@@ -307,6 +386,27 @@ pub fn unwrap_asset_key(
         reference_signature,
     );
     decrypt(record_key, wrapped_protection_info, aad.as_bytes())
+}
+
+/// Unwrap a PCS v3 wrapped CloudKit asset key against a pool of candidate record
+/// keys across PCS key rotations.
+pub fn unwrap_asset_key_with_keys(
+    candidate_record_keys: &[Vec<u8>],
+    zone_name: &str,
+    record_name: &str,
+    field_name: &str,
+    file_signature: &[u8],
+    reference_signature: &[u8],
+    wrapped_protection_info: &[u8],
+) -> Result<Vec<u8>> {
+    let aad = asset_context_aad(
+        zone_name,
+        record_name,
+        field_name,
+        file_signature,
+        reference_signature,
+    );
+    decrypt_with_keys(candidate_record_keys, wrapped_protection_info, aad.as_bytes())
 }
 
 #[cfg(test)]
@@ -477,5 +577,55 @@ mod tests {
             &wrapped,
         )
         .is_err());
+    }
+
+    #[test]
+    fn decrypt_with_keys_matches_rotated_key_and_rejects_tamper() {
+        let gen0 = vec![0x10u8; 16];
+        let gen1 = vec![0x20u8; 16];
+        let gen2 = vec![0x30u8; 32];
+        let aad = b"messageManateeZone-REC99-msgProto";
+
+        let ct_gen0 = encrypt(&gen0, b"older generation message", aad).unwrap();
+        let ct_gen2 = encrypt(&gen2, b"current generation message", aad).unwrap();
+
+        let pool = vec![gen2.clone(), gen1.clone(), gen0.clone()];
+        assert_eq!(
+            decrypt_with_keys(&pool, &ct_gen0, aad).unwrap(),
+            b"older generation message"
+        );
+        assert_eq!(
+            decrypt_with_keys(&pool, &ct_gen2, aad).unwrap(),
+            b"current generation message"
+        );
+
+        // Tampered GCM tag must fail across all candidate keys.
+        let mut tampered = ct_gen0.clone();
+        tampered[6 + 12] ^= 0x01;
+        assert!(decrypt_with_keys(&pool, &tampered, aad).is_err());
+
+        // Unknown key pool must fail closed.
+        assert!(decrypt_with_keys(&[vec![0x99u8; 16]], &ct_gen0, aad).is_err());
+        assert!(decrypt_with_keys(&[], &ct_gen0, aad).is_err());
+
+        // Multi-key asset unwrap succeeds for rotated record keys.
+        let manifest_key = [0xAAu8; 32];
+        let fsig = [0x04u8, 0x01, 0x02];
+        let rsig = [0x01u8, 0x03, 0x04];
+        let asset_aad = asset_context_aad("attachmentManateeZone", "att-1", "lqa", &fsig, &rsig);
+        let wrapped_asset = encrypt(&gen0, &manifest_key, asset_aad.as_bytes()).unwrap();
+        assert_eq!(
+            unwrap_asset_key_with_keys(
+                &pool,
+                "attachmentManateeZone",
+                "att-1",
+                "lqa",
+                &fsig,
+                &rsig,
+                &wrapped_asset,
+            )
+            .unwrap(),
+            manifest_key
+        );
     }
 }

@@ -31,6 +31,330 @@ pub const MAX_MMCS_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum protobuf metadata response size (16 MiB).
 pub const MAX_MMCS_META_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum attempts for idempotent MMCS HTTP operations (1 initial + 2 retries).
+const MMCS_MAX_ATTEMPTS: usize = 3;
+
+/// Initial exponential backoff delay before retrying transient MMCS HTTP failures.
+const MMCS_BASE_BACKOFF_MS: u64 = 250;
+
+/// Upper bound on server-supplied `Retry-After` delays for MMCS requests.
+const MMCS_MAX_RETRY_AFTER_SECS: u64 = 15;
+
+/// Canonical media type descriptor mapping file extension, MIME type, and Apple UTI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaTypeInfo {
+    pub extension: &'static str,
+    pub mime_type: &'static str,
+    pub uti: &'static str,
+}
+
+pub const MEDIA_HEIC: MediaTypeInfo = MediaTypeInfo {
+    extension: "heic",
+    mime_type: "image/heic",
+    uti: "public.heic",
+};
+pub const MEDIA_JPEG: MediaTypeInfo = MediaTypeInfo {
+    extension: "jpg",
+    mime_type: "image/jpeg",
+    uti: "public.jpeg",
+};
+pub const MEDIA_PNG: MediaTypeInfo = MediaTypeInfo {
+    extension: "png",
+    mime_type: "image/png",
+    uti: "public.png",
+};
+pub const MEDIA_GIF: MediaTypeInfo = MediaTypeInfo {
+    extension: "gif",
+    mime_type: "image/gif",
+    uti: "com.compuserve.gif",
+};
+pub const MEDIA_WEBP: MediaTypeInfo = MediaTypeInfo {
+    extension: "webp",
+    mime_type: "image/webp",
+    uti: "org.webmproject.webp",
+};
+pub const MEDIA_MP4: MediaTypeInfo = MediaTypeInfo {
+    extension: "mp4",
+    mime_type: "video/mp4",
+    uti: "public.mpeg-4",
+};
+pub const MEDIA_MOV: MediaTypeInfo = MediaTypeInfo {
+    extension: "mov",
+    mime_type: "video/quicktime",
+    uti: "com.apple.quicktime-movie",
+};
+pub const MEDIA_CAF: MediaTypeInfo = MediaTypeInfo {
+    extension: "caf",
+    mime_type: "audio/x-caf",
+    uti: "com.apple.coreaudio-format",
+};
+pub const MEDIA_M4A: MediaTypeInfo = MediaTypeInfo {
+    extension: "m4a",
+    mime_type: "audio/mp4",
+    uti: "public.mpeg-4-audio",
+};
+pub const MEDIA_MP3: MediaTypeInfo = MediaTypeInfo {
+    extension: "mp3",
+    mime_type: "audio/mpeg",
+    uti: "public.mp3",
+};
+pub const MEDIA_WAV: MediaTypeInfo = MediaTypeInfo {
+    extension: "wav",
+    mime_type: "audio/wav",
+    uti: "com.microsoft.waveform-audio",
+};
+pub const MEDIA_AAC: MediaTypeInfo = MediaTypeInfo {
+    extension: "aac",
+    mime_type: "audio/aac",
+    uti: "public.aac-audio",
+};
+pub const MEDIA_PDF: MediaTypeInfo = MediaTypeInfo {
+    extension: "pdf",
+    mime_type: "application/pdf",
+    uti: "com.adobe.pdf",
+};
+pub const MEDIA_VCARD: MediaTypeInfo = MediaTypeInfo {
+    extension: "vcf",
+    mime_type: "text/vcard",
+    uti: "public.vcard",
+};
+pub const MEDIA_TEXT: MediaTypeInfo = MediaTypeInfo {
+    extension: "txt",
+    mime_type: "text/plain",
+    uti: "public.plain-text",
+};
+
+/// Detect media content type from raw magic bytes (HEIC/HEIF, JPEG, PNG, GIF,
+/// WebP, MP4, MOV, CAF, M4A, WAV, PDF). Panic-free on arbitrarily short or
+/// malformed buffers.
+pub fn detect_media_type_from_bytes(data: &[u8]) -> Option<MediaTypeInfo> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(MEDIA_PNG);
+    }
+    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some(MEDIA_JPEG);
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some(MEDIA_GIF);
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" {
+        if &data[8..12] == b"WEBP" {
+            return Some(MEDIA_WEBP);
+        }
+        if &data[8..12] == b"WAVE" {
+            return Some(MEDIA_WAV);
+        }
+    }
+    if data.len() >= 6 && &data[0..4] == b"caff" {
+        return Some(MEDIA_CAF);
+    }
+    if data.starts_with(b"%PDF-") {
+        return Some(MEDIA_PDF);
+    }
+    // ISOBMFF `ftyp` container: HEIC/HEIF, QuickTime MOV, M4A audio, MP4 video.
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        let box_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        let ftyp_end = if box_size >= 12 {
+            box_size.min(data.len()).min(256)
+        } else {
+            data.len().min(64)
+        };
+        let major = &data[8..12];
+        let compat = if ftyp_end >= 16 { &data[16..ftyp_end] } else { &[] };
+        let has_brand = |brands: &[&[u8; 4]]| {
+            brands.iter().any(|b| major == &b[..])
+                || compat
+                    .chunks_exact(4)
+                    .any(|c| brands.iter().any(|b| c == &b[..]))
+        };
+
+        const HEIC_BRANDS: &[&[u8; 4]] = &[
+            b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heim", b"heis",
+        ];
+        const MOV_BRANDS: &[&[u8; 4]] = &[b"qt  "];
+        const M4A_BRANDS: &[&[u8; 4]] = &[b"M4A ", b"M4B ", b"M4P "];
+        const MP4_BRANDS: &[&[u8; 4]] = &[
+            b"isom", b"iso2", b"mp41", b"mp42", b"avc1", b"M4V ", b"dash", b"msnv", b"mp71",
+        ];
+
+        if has_brand(HEIC_BRANDS) {
+            return Some(MEDIA_HEIC);
+        }
+        if has_brand(MOV_BRANDS) {
+            return Some(MEDIA_MOV);
+        }
+        if has_brand(M4A_BRANDS) {
+            return Some(MEDIA_M4A);
+        }
+        if has_brand(MP4_BRANDS) {
+            return Some(MEDIA_MP4);
+        }
+    }
+    None
+}
+
+/// Map a filename or extension (case-insensitive, with or without leading dot)
+/// to a [`MediaTypeInfo`].
+pub fn media_type_for_extension(ext_or_filename: &str) -> Option<MediaTypeInfo> {
+    let trimmed = ext_or_filename.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let ext = match basename.rsplit_once('.') {
+        Some((_, e)) => e,
+        None => basename,
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "heic" | "heif" => Some(MEDIA_HEIC),
+        "jpg" | "jpeg" => Some(MEDIA_JPEG),
+        "png" => Some(MEDIA_PNG),
+        "gif" => Some(MEDIA_GIF),
+        "webp" => Some(MEDIA_WEBP),
+        "mp4" | "m4v" => Some(MEDIA_MP4),
+        "mov" | "qt" => Some(MEDIA_MOV),
+        "caf" => Some(MEDIA_CAF),
+        "m4a" | "m4b" => Some(MEDIA_M4A),
+        "mp3" => Some(MEDIA_MP3),
+        "wav" => Some(MEDIA_WAV),
+        "aac" => Some(MEDIA_AAC),
+        "pdf" => Some(MEDIA_PDF),
+        "vcf" => Some(MEDIA_VCARD),
+        "txt" => Some(MEDIA_TEXT),
+        _ => None,
+    }
+}
+
+/// Map a MIME content-type string (ignoring optional `; ...` parameters) to a
+/// [`MediaTypeInfo`].
+pub fn media_type_for_mime(mime: &str) -> Option<MediaTypeInfo> {
+    let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match base.as_str() {
+        "image/heic" | "image/heif" | "image/heic-sequence" | "image/heif-sequence" => {
+            Some(MEDIA_HEIC)
+        }
+        "image/jpeg" | "image/jpg" => Some(MEDIA_JPEG),
+        "image/png" => Some(MEDIA_PNG),
+        "image/gif" => Some(MEDIA_GIF),
+        "image/webp" => Some(MEDIA_WEBP),
+        "video/mp4" | "video/x-m4v" => Some(MEDIA_MP4),
+        "video/quicktime" => Some(MEDIA_MOV),
+        "audio/x-caf" | "audio/caf" => Some(MEDIA_CAF),
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => Some(MEDIA_M4A),
+        "audio/mpeg" | "audio/mp3" => Some(MEDIA_MP3),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some(MEDIA_WAV),
+        "audio/aac" => Some(MEDIA_AAC),
+        "application/pdf" => Some(MEDIA_PDF),
+        "text/vcard" | "text/x-vcard" => Some(MEDIA_VCARD),
+        "text/plain" => Some(MEDIA_TEXT),
+        _ => None,
+    }
+}
+
+/// Map an Apple Uniform Type Identifier (UTI) to a [`MediaTypeInfo`].
+pub fn media_type_for_uti(uti: &str) -> Option<MediaTypeInfo> {
+    match uti.trim().to_ascii_lowercase().as_str() {
+        "public.heic" | "public.heif" | "public.heif-standard" => Some(MEDIA_HEIC),
+        "public.jpeg" => Some(MEDIA_JPEG),
+        "public.png" => Some(MEDIA_PNG),
+        "com.compuserve.gif" => Some(MEDIA_GIF),
+        "org.webmproject.webp" | "public.webp" => Some(MEDIA_WEBP),
+        "public.mpeg-4" | "com.apple.m4v-video" => Some(MEDIA_MP4),
+        "com.apple.quicktime-movie" => Some(MEDIA_MOV),
+        "com.apple.coreaudio-format" => Some(MEDIA_CAF),
+        "public.mpeg-4-audio" | "com.apple.m4a-audio" => Some(MEDIA_M4A),
+        "public.mp3" => Some(MEDIA_MP3),
+        "com.microsoft.waveform-audio" => Some(MEDIA_WAV),
+        "public.aac-audio" => Some(MEDIA_AAC),
+        "com.adobe.pdf" => Some(MEDIA_PDF),
+        "public.vcard" => Some(MEDIA_VCARD),
+        "public.plain-text" | "public.utf8-plain-text" => Some(MEDIA_TEXT),
+        _ => None,
+    }
+}
+
+/// Resolve canonical [`MediaTypeInfo`] from any combination of raw payload bytes,
+/// filename/extension, MIME type, and Apple UTI. Prefers magic bytes when present
+/// while honoring `.m4a` / `audio/mp4` hints for ISO-BMFF voice notes whose `ftyp`
+/// uses generic `isom`/`mp42` brands.
+pub fn resolve_media_type(
+    data: Option<&[u8]>,
+    filename: Option<&str>,
+    mime: Option<&str>,
+    uti: Option<&str>,
+) -> Option<MediaTypeInfo> {
+    let hint = filename
+        .and_then(media_type_for_extension)
+        .or_else(|| mime.and_then(media_type_for_mime))
+        .or_else(|| uti.and_then(media_type_for_uti));
+
+    if let Some(bytes) = data {
+        if let Some(detected) = detect_media_type_from_bytes(bytes) {
+            // Audio-only M4A voice notes often carry generic `isom`/`mp42` brands.
+            if detected == MEDIA_MP4 && hint == Some(MEDIA_M4A) {
+                return Some(MEDIA_M4A);
+            }
+            return Some(detected);
+        }
+    }
+    hint
+}
+
+pub(crate) fn is_retryable_status(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+pub(crate) fn parse_retry_after(header_val: Option<&str>) -> Option<Duration> {
+    let raw = header_val?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.min(MMCS_MAX_RETRY_AFTER_SECS)))
+}
+
+pub(crate) fn compute_retry_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
+    if let Some(ra) = retry_after {
+        return ra.min(Duration::from_secs(MMCS_MAX_RETRY_AFTER_SECS));
+    }
+    let mult = 1u64.checked_shl(attempt.min(4) as u32).unwrap_or(16);
+    Duration::from_millis(MMCS_BASE_BACKOFF_MS.saturating_mul(mult).min(5_000))
+}
+
+/// Execute an idempotent MMCS HTTP call with bounded retries on transient
+/// `408`/`429`/`5xx` statuses and transport errors (honoring capped `Retry-After`).
+pub(crate) fn call_with_retry<F>(label: &str, mut make_call: F) -> Result<ureq::Response>
+where
+    F: FnMut() -> std::result::Result<ureq::Response, ureq::Error>,
+{
+    for attempt in 0..MMCS_MAX_ATTEMPTS {
+        match make_call() {
+            Ok(resp) => return Ok(resp),
+            Err(ureq::Error::Status(code, resp)) => {
+                let retry_after = parse_retry_after(resp.header("Retry-After"));
+                if is_retryable_status(code) && attempt + 1 < MMCS_MAX_ATTEMPTS {
+                    let delay = compute_retry_delay(attempt, retry_after);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    continue;
+                }
+                return Err(IMessageError::Network(format!("{label}: HTTP {code}")));
+            }
+            Err(ureq::Error::Transport(t)) => {
+                if attempt + 1 < MMCS_MAX_ATTEMPTS {
+                    let delay = compute_retry_delay(attempt, None);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    continue;
+                }
+                return Err(IMessageError::Network(format!("{label}: {t}")));
+            }
+        }
+    }
+    Err(IMessageError::Network(format!(
+        "{label}: retries exhausted"
+    )))
+}
+
 /// Allowed Apple domains for MMCS content and gateway hosts.
 const ALLOWED_APPLE_MMCS_DOMAINS: &[&str] = &[
     "icloud-content.com",
@@ -391,7 +715,7 @@ pub fn decrypt_v2_manifest(
     if manifest_key.is_empty() {
         return Err(IMessageError::Crypto("empty V2 manifest key".into()));
     }
-    if encrypted_manifest.len() < 17 {
+    if encrypted_manifest.len() < 1 + 16 + 16 {
         return Err(IMessageError::Crypto(format!(
             "MMCS V2 manifest too short ({} bytes)",
             encrypted_manifest.len()
@@ -532,6 +856,11 @@ fn decrypt_v2_chunk_with_len(
             "MMCS V2 chunk length mismatch: chunk_id declares {declared_len}, got {ct_len_u32}"
         )));
     }
+    if target_len > ct_len_u32 {
+        return Err(IMessageError::Crypto(format!(
+            "MMCS V2 chunk orig_len {target_len} exceeds ciphertext length {ct_len_u32}"
+        )));
+    }
     if target_len as usize > MAX_MMCS_DOWNLOAD_BYTES {
         return Err(IMessageError::Protocol(format!(
             "MMCS V2 chunk target_len {target_len} exceeds cap"
@@ -611,6 +940,32 @@ pub fn unwrap_asset_key(
     Ok(clear_key)
 }
 
+/// Unwrap a 24-byte `asset.protection_info` blob against any candidate record
+/// key (across PCS rotations) via RFC 3394 AES-128 Key Unwrap.
+pub fn unwrap_asset_key_with_keys(
+    record_keys: &[Vec<u8>],
+    asset_protection_info: &[u8],
+) -> Result<Zeroizing<[u8; 16]>> {
+    if record_keys.is_empty() {
+        return Err(IMessageError::Crypto(
+            "no candidate record keys provided to unwrap CloudKit asset key".into(),
+        ));
+    }
+    let mut last_err = None;
+    for key in record_keys {
+        if key.is_empty() {
+            continue;
+        }
+        match unwrap_asset_key(key, asset_protection_info) {
+            Ok(clear) => return Ok(clear),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        IMessageError::Crypto("no candidate record key unwrapped CloudKit asset key".into())
+    }))
+}
+
 /// Unwrap a CloudKit MMCS chunk `encryption_key` (`0x02 || 24 B` AES-KW wrapped under
 /// `clear_asset_key`, raw 24 B AES-KW, or `0x01 || 16 B` clear key).
 pub fn unwrap_chunk_key(
@@ -624,7 +979,13 @@ pub fn unwrap_chunk_key(
                 clear_asset_key,
                 &chunk_encryption_key[1..25],
             )?);
-            out.copy_from_slice(&raw[..16]);
+            if raw.len() != 16 {
+                return Err(IMessageError::Crypto(format!(
+                    "unwrapped CloudKit chunk key expected 16 bytes, got {}",
+                    raw.len()
+                )));
+            }
+            out.copy_from_slice(&raw);
             Ok(out)
         }
         24 => {
@@ -632,7 +993,13 @@ pub fn unwrap_chunk_key(
                 clear_asset_key,
                 chunk_encryption_key,
             )?);
-            out.copy_from_slice(&raw[..16]);
+            if raw.len() != 16 {
+                return Err(IMessageError::Crypto(format!(
+                    "unwrapped CloudKit chunk key expected 16 bytes, got {}",
+                    raw.len()
+                )));
+            }
+            out.copy_from_slice(&raw);
             Ok(out)
         }
         17 if chunk_encryption_key[0] == 0x01 => {
@@ -735,28 +1102,29 @@ pub fn authorize_get(
     let sig_hex = hex::encode(signature);
     let auth_header = format!("{sig_hex} {auth_token}");
 
-    let resp = agent
-        .post(&url)
-        .set("Content-Type", "application/vnd.com.apple.me.ubchunk+protobuf")
-        .set("Accept", "application/vnd.com.apple.me.ubchunk+protobuf")
-        .set("X-Apple-Request-UUID", &random_uuid_v4())
-        .set("X-Apple-mme-dsid", mmcs_owner)
-        .set("X-Apple-mmcs-Proto-Version", "5.0")
-        .set("X-Apple-mmcs-Plist-Version", "v1.0")
-        .set(
-            "X-Apple-mmcs-Plist-Sha256",
-            "fvj0Y/Ybu1pq0r4NxXw3eP51exujUkEAd7LllbkTdK8=",
-        )
-        .set("X-MMe-Client-Info", &cfg.mme_client_info)
-        .set(
-            "X-Apple-mmcs-DataClass",
-            "com.apple.Dataclass.Messenger",
-        )
-        .set("X-Apple-mmcs-Auth", &auth_header)
-        .set("Accept-Language", "en-us")
-        .set("User-Agent", &cfg.user_agent)
-        .send_bytes(&body)
-        .map_err(|e| IMessageError::Network(format!("MMCS authorizeGet: {e}")))?;
+    let resp = call_with_retry("MMCS authorizeGet", || {
+        agent
+            .post(&url)
+            .set("Content-Type", "application/vnd.com.apple.me.ubchunk+protobuf")
+            .set("Accept", "application/vnd.com.apple.me.ubchunk+protobuf")
+            .set("X-Apple-Request-UUID", &random_uuid_v4())
+            .set("X-Apple-mme-dsid", mmcs_owner)
+            .set("X-Apple-mmcs-Proto-Version", "5.0")
+            .set("X-Apple-mmcs-Plist-Version", "v1.0")
+            .set(
+                "X-Apple-mmcs-Plist-Sha256",
+                "fvj0Y/Ybu1pq0r4NxXw3eP51exujUkEAd7LllbkTdK8=",
+            )
+            .set("X-MMe-Client-Info", &cfg.mme_client_info)
+            .set(
+                "X-Apple-mmcs-DataClass",
+                "com.apple.Dataclass.Messenger",
+            )
+            .set("X-Apple-mmcs-Auth", &auth_header)
+            .set("Accept-Language", "en-us")
+            .set("User-Agent", &cfg.user_agent)
+            .send_bytes(&body)
+    })?;
 
     let raw = read_bounded(resp, MAX_MMCS_META_BYTES)?;
     let parsed = mmcs_proto::AuthorizeGetResponse::decode(raw.as_slice())
@@ -790,31 +1158,31 @@ fn fetch_container_bytes(
     } else {
         http_req.method.as_str()
     };
-    let mut req = agent.request(method, &url);
-    if let Some(ua) = user_agent {
-        req = req.set("User-Agent", ua);
-    }
-    for h in &http_req.headers {
-        if !h.name.is_empty()
-            && !h.name.contains('\r')
-            && !h.name.contains('\n')
-            && !h.value.contains('\r')
-            && !h.value.contains('\n')
-        {
-            req = req.set(&h.name, &h.value);
+    let resp = call_with_retry("MMCS container GET", || {
+        let mut req = agent.request(method, &url);
+        if let Some(ua) = user_agent {
+            req = req.set("User-Agent", ua);
         }
-    }
-    if !container.auth_part1.is_empty() || !container.auth_part2.is_empty() {
-        let auth = if container.auth_part2.is_empty() {
-            container.auth_part1.clone()
-        } else {
-            format!("{} {}", container.auth_part1, container.auth_part2)
-        };
-        req = req.set("X-Apple-mmcs-Auth", &auth);
-    }
-    let resp = req
-        .call()
-        .map_err(|e| IMessageError::Network(format!("MMCS container GET: {e}")))?;
+        for h in &http_req.headers {
+            if !h.name.is_empty()
+                && !h.name.contains('\r')
+                && !h.name.contains('\n')
+                && !h.value.contains('\r')
+                && !h.value.contains('\n')
+            {
+                req = req.set(&h.name, &h.value);
+            }
+        }
+        if !container.auth_part1.is_empty() || !container.auth_part2.is_empty() {
+            let auth = if container.auth_part2.is_empty() {
+                container.auth_part1.clone()
+            } else {
+                format!("{} {}", container.auth_part1, container.auth_part2)
+            };
+            req = req.set("X-Apple-mmcs-Auth", &auth);
+        }
+        req.call()
+    })?;
     read_bounded(resp, MAX_MMCS_DOWNLOAD_BYTES)
 }
 
@@ -860,19 +1228,20 @@ pub fn download_raw_v1_direct(
     validate_apple_mmcs_url(url, cfg.allow_insecure_http)?;
     let sig_hex = hex::encode_upper(signature);
     let auth_header = format!("{sig_hex} {mmcs_owner} {auth_token}");
-    let resp = agent
-        .get(url)
-        .set("X-Apple-Request-UUID", &random_uuid_v4())
-        .set("X-Apple-mmcs-Proto-Version", "4.0")
-        .set("X-MMe-Client-Info", &cfg.mme_client_info)
-        .set(
-            "X-Apple-mmcs-DataClass",
-            "com.apple.Dataclass.Messenger",
-        )
-        .set("X-Apple-mmcs-Auth", &auth_header)
-        .set("User-Agent", &cfg.user_agent)
-        .call()
-        .map_err(|e| IMessageError::Network(format!("MMCS V1 direct GET: {e}")))?;
+    let resp = call_with_retry("MMCS V1 direct GET", || {
+        agent
+            .get(url)
+            .set("X-Apple-Request-UUID", &random_uuid_v4())
+            .set("X-Apple-mmcs-Proto-Version", "4.0")
+            .set("X-MMe-Client-Info", &cfg.mme_client_info)
+            .set(
+                "X-Apple-mmcs-DataClass",
+                "com.apple.Dataclass.Messenger",
+            )
+            .set("X-Apple-mmcs-Auth", &auth_header)
+            .set("User-Agent", &cfg.user_agent)
+            .call()
+    })?;
     read_bounded(resp, MAX_MMCS_DOWNLOAD_BYTES)
 }
 
@@ -1100,23 +1469,20 @@ pub fn decrypt_v2_from_response(
     Ok(plaintext)
 }
 
-/// Decrypt a CloudKit record's asset from an already-fetched [`mmcs_proto::AuthorizeGetResponse`]
-/// and `asset.protection_info` using `record_key` -> `clearAssetKey` -> chunk key -> AES-128-CFB.
-pub fn decrypt_record_asset_containers(
+fn decrypt_record_asset_containers_with_clear_key(
     agent: &ureq::Agent,
-    record_key: &[u8],
-    asset_protection_info: &[u8],
+    clear_asset_key: &[u8; 16],
     auth_resp: &mmcs_proto::AuthorizeGetResponse,
+    file_signature: Option<&[u8]>,
     allow_insecure_http: bool,
 ) -> Result<Vec<u8>> {
-    let clear_asset_key = unwrap_asset_key(record_key, asset_protection_info)?;
     let body = auth_resp
         .body
         .as_ref()
         .ok_or_else(|| IMessageError::Protocol("CloudKit asset response missing body".into()))?;
-    let refs = body
-        .references
-        .first()
+    let refs = file_signature
+        .and_then(|s| body.references.iter().find(|r| r.file_checksum == s))
+        .or_else(|| body.references.first())
         .ok_or_else(|| IMessageError::Protocol("CloudKit asset response missing references".into()))?;
 
     let mut container_cache: Vec<Option<Vec<u8>>> = vec![None; body.containers.len()];
@@ -1146,7 +1512,7 @@ pub fn decrypt_record_asset_containers(
             .ok_or_else(|| {
                 IMessageError::Crypto("CloudKit asset chunk missing encryption_key".into())
             })?;
-        let chunk_key = unwrap_chunk_key(&clear_asset_key, enc_key_bytes)?;
+        let chunk_key = unwrap_chunk_key(clear_asset_key, enc_key_bytes)?;
         let pt_chunk = decrypt_aes128_cfb_zero_iv(&chunk_key, ct_chunk);
         if out.len().saturating_add(pt_chunk.len()) > MAX_MMCS_DOWNLOAD_BYTES {
             return Err(IMessageError::Protocol(
@@ -1156,6 +1522,25 @@ pub fn decrypt_record_asset_containers(
         out.extend_from_slice(&pt_chunk);
     }
     Ok(out)
+}
+
+/// Decrypt a CloudKit record's asset from an already-fetched [`mmcs_proto::AuthorizeGetResponse`]
+/// and `asset.protection_info` using `record_key` -> `clearAssetKey` -> chunk key -> AES-128-CFB.
+pub fn decrypt_record_asset_containers(
+    agent: &ureq::Agent,
+    record_key: &[u8],
+    asset_protection_info: &[u8],
+    auth_resp: &mmcs_proto::AuthorizeGetResponse,
+    allow_insecure_http: bool,
+) -> Result<Vec<u8>> {
+    let clear_asset_key = unwrap_asset_key(record_key, asset_protection_info)?;
+    decrypt_record_asset_containers_with_clear_key(
+        agent,
+        &clear_asset_key,
+        auth_resp,
+        None,
+        allow_insecure_http,
+    )
 }
 
 /// Preferred CloudKit attachment asset field order when `field_name` is `None`.
@@ -1213,6 +1598,33 @@ pub fn download_record_asset(
     record_name: &str,
     field_name: Option<&str>,
 ) -> Result<(String, Vec<u8>)> {
+    download_record_asset_with_keys(
+        agent,
+        ck,
+        anisette,
+        &[record_key.to_vec()],
+        zone_name,
+        owner_id,
+        record_name,
+        field_name,
+    )
+}
+
+/// Fetch a CloudKit record with downloadable asset metadata, unwrap its
+/// `asset.protection_info` against any candidate key in `record_keys` (supporting
+/// rotated PCS zone/template/record keys), download its MMCS chunks with bounded
+/// retries and size enforcement, and return `(field_name, decrypted_bytes)`.
+#[allow(clippy::too_many_arguments)]
+pub fn download_record_asset_with_keys(
+    agent: &ureq::Agent,
+    ck: &crate::cloudkit::CloudKitClient,
+    anisette: &mut dyn crate::anisette::AnisetteProvider,
+    record_keys: &[Vec<u8>],
+    zone_name: &str,
+    owner_id: &str,
+    record_name: &str,
+    field_name: Option<&str>,
+) -> Result<(String, Vec<u8>)> {
     let (record, bundled) =
         ck.fetch_record_with_assets(anisette, zone_name, owner_id, record_name, true)?;
 
@@ -1222,8 +1634,13 @@ pub fn download_record_asset(
         ))
     })?;
 
-    // Inline unencrypted or pre-fetched data if present
+    // Inline unencrypted or pre-fetched data if present (still bounded by MAX_MMCS_DOWNLOAD_BYTES).
     if let Some(inline) = asset.data.as_deref().filter(|d| !d.is_empty()) {
+        if inline.len() > MAX_MMCS_DOWNLOAD_BYTES {
+            return Err(IMessageError::Protocol(
+                "CloudKit inline asset exceeds download size limit".into(),
+            ));
+        }
         return Ok((actual_field, inline.to_vec()));
     }
 
@@ -1272,14 +1689,14 @@ pub fn download_record_asset(
             };
             Some(authorize_get(agent, &cfg, base_url, owner, sig, token, 81)?)
         } else {
-            let mut req = agent.get(base_url);
-            if !token.is_empty() && !sig.is_empty() {
-                let auth = format!("{} {}", hex::encode(sig), token);
-                req = req.set("X-Apple-mmcs-Auth", &auth);
-            }
-            let resp = req
-                .call()
-                .map_err(|e| IMessageError::Network(format!("CloudKit asset GET: {e}")))?;
+            let resp = call_with_retry("CloudKit asset GET", || {
+                let mut req = agent.get(base_url);
+                if !token.is_empty() && !sig.is_empty() {
+                    let auth = format!("{} {}", hex::encode(sig), token);
+                    req = req.set("X-Apple-mmcs-Auth", &auth);
+                }
+                req.call()
+            })?;
             let bytes = read_bounded(resp, MAX_MMCS_DOWNLOAD_BYTES)?;
             return Ok((actual_field, bytes));
         }
@@ -1310,7 +1727,14 @@ pub fn download_record_asset(
         .is_some_and(|r| r.manifest_reference.is_some());
 
     if pi.len() == 24 && !has_v2_manifest {
-        let pt = decrypt_record_asset_containers(agent, record_key, pi, &auth_resp, false)?;
+        let clear_asset_key = unwrap_asset_key_with_keys(record_keys, pi)?;
+        let pt = decrypt_record_asset_containers_with_clear_key(
+            agent,
+            &clear_asset_key,
+            &auth_resp,
+            asset.signature.as_deref(),
+            false,
+        )?;
         return Ok((actual_field, pt));
     }
 
@@ -1325,8 +1749,8 @@ pub fn download_record_asset(
         let rsig = asset.reference_signature.as_deref().ok_or_else(|| {
             IMessageError::CloudKit("asset missing reference_signature for AAD".into())
         })?;
-        Zeroizing::new(pcs::unwrap_asset_key(
-            record_key,
+        Zeroizing::new(pcs::unwrap_asset_key_with_keys(
+            record_keys,
             zone_name,
             record_name,
             &actual_field,
@@ -1351,41 +1775,13 @@ pub fn download_record_asset(
     if clear_key.len() == 16 {
         let mut ck16 = Zeroizing::new([0u8; 16]);
         ck16.copy_from_slice(&clear_key);
-        let body = auth_resp
-            .body
-            .as_ref()
-            .ok_or_else(|| IMessageError::Protocol("CloudKit asset response missing body".into()))?;
-        let refs = asset
-            .signature
-            .as_deref()
-            .and_then(|s| body.references.iter().find(|r| r.file_checksum == s))
-            .or_else(|| body.references.first())
-            .ok_or_else(|| IMessageError::Protocol("CloudKit asset response missing references".into()))?;
-        let mut container_cache: Vec<Option<Vec<u8>>> = vec![None; body.containers.len()];
-        let mut out = Vec::new();
-        for cref in &refs.chunk_references {
-            let cidx = cref.container_index as usize;
-            let kidx = cref.chunk_index as usize;
-            let container = body.containers.get(cidx).ok_or_else(|| {
-                IMessageError::Protocol(format!("CloudKit asset container_index {cidx} out of range"))
-            })?;
-            if container_cache[cidx].is_none() {
-                container_cache[cidx] = Some(fetch_container_bytes(agent, container, None, false)?);
-            }
-            let wrapper = container.chunks.get(kidx).ok_or_else(|| {
-                IMessageError::Protocol(format!("CloudKit asset chunk_index {kidx} out of range"))
-            })?;
-            let ct_chunk = slice_container_chunk(container_cache[cidx].as_ref().unwrap(), wrapper)?;
-            let enc_key_bytes = wrapper
-                .meta
-                .as_ref()
-                .and_then(|m| m.encryption_key.as_deref())
-                .ok_or_else(|| {
-                    IMessageError::Crypto("CloudKit asset chunk missing encryption_key".into())
-                })?;
-            let chunk_key = unwrap_chunk_key(&ck16, enc_key_bytes)?;
-            out.extend_from_slice(&decrypt_aes128_cfb_zero_iv(&chunk_key, ct_chunk));
-        }
+        let out = decrypt_record_asset_containers_with_clear_key(
+            agent,
+            &ck16,
+            &auth_resp,
+            asset.signature.as_deref(),
+            false,
+        )?;
         return Ok((actual_field, out));
     }
 
@@ -1643,5 +2039,156 @@ mod tests {
         };
         let (fname2, _) = select_record_asset(&rec2, None).unwrap();
         assert_eq!(fname2, "a");
+    }
+
+    #[test]
+    fn media_type_detection_and_resolution_all_formats() {
+        // HEIC / JPEG / PNG / GIF / WebP / MP4 / MOV / CAF / M4A magic bytes
+        let heic = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic";
+        let jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF";
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+        let gif = b"GIF89a\x01\x00\x01\x00";
+        let webp = b"RIFF\x20\x00\x00\x00WEBPVP8 ";
+        let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isommp42";
+        let mov = b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  ";
+        let caf = b"caff\x00\x01\x00\x00desc";
+        let m4a = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A isom";
+
+        assert_eq!(detect_media_type_from_bytes(heic), Some(MEDIA_HEIC));
+        assert_eq!(detect_media_type_from_bytes(jpeg), Some(MEDIA_JPEG));
+        assert_eq!(detect_media_type_from_bytes(png), Some(MEDIA_PNG));
+        assert_eq!(detect_media_type_from_bytes(gif), Some(MEDIA_GIF));
+        assert_eq!(detect_media_type_from_bytes(webp), Some(MEDIA_WEBP));
+        assert_eq!(detect_media_type_from_bytes(mp4), Some(MEDIA_MP4));
+        assert_eq!(detect_media_type_from_bytes(mov), Some(MEDIA_MOV));
+        assert_eq!(detect_media_type_from_bytes(caf), Some(MEDIA_CAF));
+        assert_eq!(detect_media_type_from_bytes(m4a), Some(MEDIA_M4A));
+
+        // Extension, MIME, and UTI lookups
+        assert_eq!(media_type_for_extension("Audio Message.CAF"), Some(MEDIA_CAF));
+        assert_eq!(media_type_for_extension("voice-note.m4a"), Some(MEDIA_M4A));
+        assert_eq!(media_type_for_extension("IMG_001.HEIC"), Some(MEDIA_HEIC));
+        assert_eq!(media_type_for_mime("audio/x-m4a; codecs=mp4a"), Some(MEDIA_M4A));
+        assert_eq!(media_type_for_mime("audio/x-caf"), Some(MEDIA_CAF));
+        assert_eq!(media_type_for_uti("com.apple.quicktime-movie"), Some(MEDIA_MOV));
+        assert_eq!(media_type_for_uti("public.mpeg-4-audio"), Some(MEDIA_M4A));
+
+        // Disambiguates generic isom/mp42 voice notes when filename/MIME says .m4a
+        assert_eq!(
+            resolve_media_type(Some(mp4), Some("voice.m4a"), Some("audio/mp4"), None),
+            Some(MEDIA_M4A)
+        );
+        // Short / malformed buffers return None without panicking
+        assert_eq!(detect_media_type_from_bytes(b""), None);
+        assert_eq!(detect_media_type_from_bytes(b"\x00\x00\x00\x02ftyp"), None);
+        assert_eq!(detect_media_type_from_bytes(b"\xff\xff\xff\xffftypXXXX"), None);
+    }
+
+    #[test]
+    fn malformed_v2_bounds_and_multi_key_asset_unwrap_safety() {
+        // Forged V2 orig_len larger than ciphertext length must fail before resizing
+        let mut chunk_key = [0u8; 33];
+        chunk_key[0] = 0x04;
+        chunk_key[1..33].copy_from_slice(&[0x55u8; 32]);
+        let (ct, chunk_id) = encrypt_v2_chunk(&chunk_key, b"short").unwrap();
+        assert!(decrypt_v2_chunk_with_len(&chunk_key, &chunk_id, &ct, Some(100_000_000)).is_err());
+
+        // Truncated V2 manifest must fail cleanly
+        assert!(decrypt_v2_manifest(&[0x11u8; 32], &[0x04; 20]).is_err());
+        assert!(decrypt_v2_manifest(&[], &[0x04; 64]).is_err());
+
+        // Multi-key CloudKit asset unwrap succeeds with non-first rotated record key
+        let old_key = [0x10u8; 16];
+        let active_key = [0x20u8; 16];
+        let clear_asset = [0x33u8; 16];
+        let wrap_key = pcs::derive_wrapping_key(&active_key);
+        let asset_pi = pcs_zone::aes_key_wrap(&wrap_key[..], &clear_asset).unwrap();
+        let recovered = unwrap_asset_key_with_keys(
+            &[old_key.to_vec(), active_key.to_vec()],
+            &asset_pi,
+        )
+        .unwrap();
+        assert_eq!(&recovered[..], &clear_asset);
+        assert!(unwrap_asset_key_with_keys(&[old_key.to_vec()], &asset_pi).is_err());
+        assert!(unwrap_chunk_key(&clear_asset, b"bad").is_err());
+    }
+
+    #[test]
+    fn retry_helper_recovers_from_503_and_does_not_retry_403() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        assert!(is_retryable_status(408));
+        assert!(is_retryable_status(429));
+        assert!(is_retryable_status(503));
+        assert!(!is_retryable_status(403));
+        assert!(!is_retryable_status(404));
+        assert_eq!(parse_retry_after(Some("999")), Some(Duration::from_secs(MMCS_MAX_RETRY_AFTER_SECS)));
+        assert_eq!(parse_retry_after(Some("0")), Some(Duration::from_secs(0)));
+
+        // Spin up a loopback server: 1st request -> 503 Retry-After: 0, 2nd -> 200 OK;
+        // `/deny` always returns 403 and must only be hit once.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ok_hits = Arc::new(AtomicUsize::new(0));
+        let deny_hits = Arc::new(AtomicUsize::new(0));
+        let ok_hits_srv = Arc::clone(&ok_hits);
+        let deny_hits_srv = Arc::clone(&deny_hits);
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 1024];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                if req_str.contains("/deny") {
+                    deny_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else {
+                    let hit = ok_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    if hit == 0 {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload",
+                        );
+                    }
+                }
+            }
+        });
+
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let cfg = crate::mmcs_upload::MmcsConfig {
+            allow_insecure_http: true,
+            ..Default::default()
+        };
+        let bytes = download_raw_v1_direct(
+            &agent,
+            &cfg,
+            &format!("http://{addr}/blob"),
+            "OWNER",
+            &[0x81; 21],
+            "tok",
+        )
+        .unwrap();
+        assert_eq!(bytes, b"payload");
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 2);
+
+        assert!(download_raw_v1_direct(
+            &agent,
+            &cfg,
+            &format!("http://{addr}/deny"),
+            "OWNER",
+            &[0x81; 21],
+            "tok",
+        )
+        .is_err());
+        assert_eq!(deny_hits.load(Ordering::SeqCst), 1);
+
+        handle.join().unwrap();
     }
 }

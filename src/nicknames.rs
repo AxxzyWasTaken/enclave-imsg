@@ -293,7 +293,7 @@ pub fn parse_nickname_bplist(raw: &[u8]) -> Result<SharedNickname> {
         .as_dictionary()
         .ok_or_else(|| IMessageError::Plist("nickname payload is not a plist dictionary".into()))?;
 
-    let first_name = dict
+    let mut first_name = dict
         .get("firstName")
         .or_else(|| dict.get("fn"))
         .or_else(|| dict.get("first_name"))
@@ -301,7 +301,7 @@ pub fn parse_nickname_bplist(raw: &[u8]) -> Result<SharedNickname> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let last_name = dict
+    let mut last_name = dict
         .get("lastName")
         .or_else(|| dict.get("ln"))
         .or_else(|| dict.get("last_name"))
@@ -309,6 +309,29 @@ pub fn parse_nickname_bplist(raw: &[u8]) -> Result<SharedNickname> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    if first_name.is_none() && last_name.is_none() {
+        if let Some(display) = dict
+            .get("displayName")
+            .or_else(|| dict.get("display_name"))
+            .or_else(|| dict.get("name"))
+            .and_then(plist::Value::as_string)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some((first, rest)) = display.split_once(char::is_whitespace) {
+                let first = first.trim();
+                let rest = rest.trim();
+                if !first.is_empty() {
+                    first_name = Some(first.to_owned());
+                }
+                if !rest.is_empty() {
+                    last_name = Some(rest.to_owned());
+                }
+            } else {
+                first_name = Some(display.to_owned());
+            }
+        }
+    }
     let avatar_bytes = extract_avatar_from_plist_dict(dict);
 
     Ok(SharedNickname {
@@ -319,9 +342,9 @@ pub fn parse_nickname_bplist(raw: &[u8]) -> Result<SharedNickname> {
 }
 
 fn extract_avatar_from_plist_dict(dict: &plist::Dictionary) -> Option<Vec<u8>> {
-    for key in ["avatar", "avatarData", "imageData", "av"] {
+    for key in ["avatar", "avatarImage", "avatarData", "imageData", "av", "image"] {
         let Some(val) = dict.get(key) else { continue };
-        if let Some(bytes) = extract_bytes_from_value(val) {
+        if let Some(bytes) = extract_bytes_from_value(val, 0) {
             if !bytes.is_empty() && bytes.len() <= MAX_AVATAR_BYTES {
                 return Some(bytes);
             }
@@ -330,20 +353,30 @@ fn extract_avatar_from_plist_dict(dict: &plist::Dictionary) -> Option<Vec<u8>> {
     None
 }
 
-fn extract_bytes_from_value(val: &plist::Value) -> Option<Vec<u8>> {
+fn extract_bytes_from_value(val: &plist::Value, depth: usize) -> Option<Vec<u8>> {
+    if depth >= 8 {
+        return None;
+    }
     if let Some(b) = val.as_data() {
-        return Some(b.to_vec());
+        return (!b.is_empty() && b.len() <= MAX_AVATAR_BYTES).then(|| b.to_vec());
     }
     if let Some(d) = val.as_dictionary() {
-        for k in ["imageData", "data", "NS.data", "bytes"] {
+        for k in ["imageData", "avatarData", "data", "NS.data", "bytes", "image", "avatar"] {
             if let Some(sub) = d.get(k) {
-                if let Some(b) = extract_bytes_from_value(sub) {
+                if let Some(b) = extract_bytes_from_value(sub, depth + 1) {
                     return Some(b);
                 }
             }
         }
     }
     None
+}
+
+/// Detect the image [`crate::mmcs::MediaTypeInfo`] of shared nickname avatar
+/// bytes (PNG, JPEG, HEIC, GIF, WebP).
+pub fn detect_avatar_media_type(bytes: &[u8]) -> Option<crate::mmcs::MediaTypeInfo> {
+    let info = crate::mmcs::detect_media_type_from_bytes(bytes)?;
+    info.mime_type.starts_with("image/").then_some(info)
 }
 
 /// Unpack a cipher-field blob encoded either as an Apple bplist dictionary
@@ -392,15 +425,16 @@ fn decrypt_cipher_blob(record_key: &[u8], field_name: &str, blob: &[u8]) -> Resu
 }
 
 fn looks_like_image(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+    detect_avatar_media_type(bytes).is_some()
         || (bytes.len() >= 12 && &bytes[4..8] == b"ftyp")
-        || bytes.starts_with(b"GIF8")
-        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
 }
 
 fn fetch_public_asset_bytes(asset: &crate::cloudkit_proto::Asset) -> Option<Vec<u8>> {
-    if let Some(inline) = asset.data.as_deref().filter(|d| !d.is_empty() && d.len() <= MAX_AVATAR_BYTES) {
+    if let Some(inline) = asset
+        .data
+        .as_deref()
+        .filter(|d| !d.is_empty() && d.len() <= MAX_AVATAR_BYTES)
+    {
         return Some(inline.to_vec());
     }
     let url = asset
@@ -410,14 +444,21 @@ fn fetch_public_asset_bytes(asset: &crate::cloudkit_proto::Asset) -> Option<Vec<
     if crate::mmcs::validate_apple_mmcs_url(url, false).is_err() {
         return None;
     }
+    let auth_header = asset
+        .signature
+        .as_deref()
+        .zip(asset.download_token.as_deref())
+        .filter(|(sig, tok)| !sig.is_empty() && !tok.is_empty())
+        .map(|(sig, tok)| format!("{} {}", hex::encode(sig), tok));
     let agent = crate::tls::apple_no_redirect_agent();
-    let mut req = agent.get(url);
-    if let (Some(sig), Some(tok)) = (asset.signature.as_deref(), asset.download_token.as_deref()) {
-        if !sig.is_empty() && !tok.is_empty() {
-            req = req.set("X-Apple-mmcs-Auth", &format!("{} {}", hex::encode(sig), tok));
+    let resp = crate::mmcs::call_with_retry("nickname avatar asset GET", || {
+        let mut req = agent.get(url);
+        if let Some(ref auth) = auth_header {
+            req = req.set("X-Apple-mmcs-Auth", auth);
         }
-    }
-    let resp = req.call().ok()?;
+        req.call()
+    })
+    .ok()?;
     let mut raw = Vec::new();
     resp.into_reader()
         .take((MAX_AVATAR_BYTES + 1) as u64)
@@ -429,10 +470,200 @@ fn fetch_public_asset_bytes(asset: &crate::cloudkit_proto::Asset) -> Option<Vec<
     Some(raw)
 }
 
+fn extract_avatar_iv_tag_only(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let v = plist::from_bytes::<plist::Value>(bytes).ok()?;
+    let d = v.as_dictionary()?;
+    // A separate-asset IV/tag descriptor carries `i`/`IV` and `t`/`tag` without inline ciphertext.
+    let has_ct = d.contains_key("c") || d.contains_key("cipherData") || d.contains_key("ciphertext");
+    if has_ct {
+        return None;
+    }
+    let iv = d
+        .get("i")
+        .or_else(|| d.get("IV"))
+        .or_else(|| d.get("iv"))
+        .and_then(plist::Value::as_data)?;
+    let tag = d
+        .get("t")
+        .or_else(|| d.get("tag"))
+        .or_else(|| d.get("hmac"))
+        .and_then(plist::Value::as_data)?;
+    Some((iv.to_vec(), tag.to_vec()))
+}
+
+/// Decode and authenticate a CloudKit public nickname [`crate::cloudkit_proto::Record`]
+/// offline (using inline asset bytes when present, without performing network I/O).
+///
+/// Fails closed (`Err(IMessageError::Crypto(...))`) when encrypted fields are present
+/// and every decryption/HMAC verification attempt fails.
+pub fn decode_nickname_record(
+    record: &crate::cloudkit_proto::Record,
+    record_key: &[u8],
+) -> Result<SharedNickname> {
+    decode_nickname_record_with_fetcher(record, record_key, |asset| {
+        asset
+            .data
+            .as_deref()
+            .filter(|d| !d.is_empty() && d.len() <= MAX_AVATAR_BYTES)
+            .map(|d| d.to_vec())
+    })
+}
+
+fn decode_nickname_record_with_fetcher<F>(
+    record: &crate::cloudkit_proto::Record,
+    record_key: &[u8],
+    mut fetch_asset: F,
+) -> Result<SharedNickname>
+where
+    F: FnMut(&crate::cloudkit_proto::Asset) -> Option<Vec<u8>>,
+{
+    let _ = derive_nickname_keys(record_key)?;
+
+    let mut nick = SharedNickname::default();
+    let mut avatar_iv_tag: Option<(Vec<u8>, Vec<u8>)> = None;
+    let mut avatar_asset_raw: Option<Vec<u8>> = None;
+    let mut encrypted_attempts = 0usize;
+    let mut encrypted_successes = 0usize;
+    let mut last_crypto_err: Option<IMessageError> = None;
+
+    for field in &record.record_field {
+        let fname = field
+            .identifier
+            .as_ref()
+            .and_then(|id| id.name.as_deref())
+            .unwrap_or("");
+        let Some(val) = &field.value else { continue };
+
+        if let Some(bytes) = val.bytes_value.as_deref().filter(|b| !b.is_empty()) {
+            match fname {
+                "encryptedData" | "publicData" | "nicknameData" | "data" => {
+                    encrypted_attempts += 1;
+                    match decrypt_cipher_blob(record_key, fname, bytes) {
+                        Ok(pt) => {
+                            encrypted_successes += 1;
+                            if let Ok(parsed) = parse_nickname_bplist(&pt) {
+                                if nick.first_name.is_none() {
+                                    nick.first_name = parsed.first_name;
+                                }
+                                if nick.last_name.is_none() {
+                                    nick.last_name = parsed.last_name;
+                                }
+                                if nick.avatar_bytes.is_none() {
+                                    nick.avatar_bytes = parsed.avatar_bytes;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            last_crypto_err = Some(e);
+                        }
+                    }
+                }
+                "firstName" => {
+                    encrypted_attempts += 1;
+                    match decrypt_cipher_blob(record_key, "firstName", bytes) {
+                        Ok(pt) => {
+                            encrypted_successes += 1;
+                            if let Ok(s) = std::str::from_utf8(&pt) {
+                                let t = s.trim();
+                                if !t.is_empty() {
+                                    nick.first_name = Some(t.to_owned());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            last_crypto_err = Some(e);
+                        }
+                    }
+                }
+                "lastName" => {
+                    encrypted_attempts += 1;
+                    match decrypt_cipher_blob(record_key, "lastName", bytes) {
+                        Ok(pt) => {
+                            encrypted_successes += 1;
+                            if let Ok(s) = std::str::from_utf8(&pt) {
+                                let t = s.trim();
+                                if !t.is_empty() {
+                                    nick.last_name = Some(t.to_owned());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            last_crypto_err = Some(e);
+                        }
+                    }
+                }
+                "avatar" | "avatarData" => {
+                    if let Some(iv_tag) = extract_avatar_iv_tag_only(bytes) {
+                        avatar_iv_tag = Some(iv_tag);
+                    } else {
+                        encrypted_attempts += 1;
+                        match decrypt_cipher_blob(record_key, fname, bytes) {
+                            Ok(pt) => {
+                                encrypted_successes += 1;
+                                if !pt.is_empty() && pt.len() <= MAX_AVATAR_BYTES {
+                                    nick.avatar_bytes = Some(pt);
+                                }
+                            }
+                            Err(e) => {
+                                last_crypto_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(asset) = &val.asset_value {
+            if fname.to_ascii_lowercase().contains("avatar") || avatar_asset_raw.is_none() {
+                avatar_asset_raw = fetch_asset(asset);
+            }
+        }
+    }
+
+    if nick.avatar_bytes.is_none() {
+        if let Some(raw_asset) = avatar_asset_raw {
+            if raw_asset.len() <= MAX_AVATAR_BYTES {
+                if let Some((iv, tag)) = avatar_iv_tag {
+                    encrypted_attempts += 1;
+                    match decrypt_nickname_field_with_key(
+                        record_key, "avatar", &iv, &raw_asset, &tag,
+                    ) {
+                        Ok(pt) if !pt.is_empty() && pt.len() <= MAX_AVATAR_BYTES => {
+                            encrypted_successes += 1;
+                            nick.avatar_bytes = Some(pt);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            last_crypto_err = Some(e);
+                        }
+                    }
+                } else if let Ok(pt) = decrypt_cipher_blob(record_key, "avatar", &raw_asset) {
+                    encrypted_successes += 1;
+                    if !pt.is_empty() && pt.len() <= MAX_AVATAR_BYTES {
+                        nick.avatar_bytes = Some(pt);
+                    }
+                } else if looks_like_image(&raw_asset) {
+                    nick.avatar_bytes = Some(raw_asset);
+                }
+            }
+        }
+    }
+
+    if encrypted_attempts > 0 && encrypted_successes == 0 && nick == SharedNickname::default() {
+        return Err(last_crypto_err.unwrap_or_else(|| {
+            IMessageError::Crypto("all encrypted nickname fields failed authentication".into())
+        }));
+    }
+
+    Ok(nick)
+}
+
 /// Fetch and decrypt a peer's shared iMessage name and photo from the public
 /// `com.apple.messages.nicknames` CloudKit database.
 ///
-/// Missing or expired public records return an `Err` cleanly without panicking.
+/// Missing, expired, or unauthenticated public records return an `Err` cleanly
+/// without panicking.
 pub fn fetch_shared_nickname(
     ck_public: &CloudKitClient,
     anisette: &mut dyn AnisetteProvider,
@@ -455,99 +686,7 @@ pub fn fetch_shared_nickname(
         true,
     )?;
 
-    let mut nick = SharedNickname::default();
-    let mut avatar_iv_tag: Option<(Vec<u8>, Vec<u8>)> = None;
-    let mut avatar_asset_raw: Option<Vec<u8>> = None;
-
-    for field in &record.record_field {
-        let fname = field
-            .identifier
-            .as_ref()
-            .and_then(|id| id.name.as_deref())
-            .unwrap_or("");
-        let Some(val) = &field.value else { continue };
-
-        if let Some(bytes) = val.bytes_value.as_deref().filter(|b| !b.is_empty()) {
-            match fname {
-                "encryptedData" | "publicData" | "nicknameData" | "data" => {
-                    if let Ok(pt) = decrypt_cipher_blob(record_key, fname, bytes) {
-                        if let Ok(parsed) = parse_nickname_bplist(&pt) {
-                            if nick.first_name.is_none() {
-                                nick.first_name = parsed.first_name;
-                            }
-                            if nick.last_name.is_none() {
-                                nick.last_name = parsed.last_name;
-                            }
-                            if nick.avatar_bytes.is_none() {
-                                nick.avatar_bytes = parsed.avatar_bytes;
-                            }
-                        }
-                    }
-                }
-                "firstName" => {
-                    if let Ok(pt) = decrypt_cipher_blob(record_key, "firstName", bytes) {
-                        if let Ok(s) = std::str::from_utf8(&pt) {
-                            let t = s.trim();
-                            if !t.is_empty() {
-                                nick.first_name = Some(t.to_owned());
-                            }
-                        }
-                    }
-                }
-                "lastName" => {
-                    if let Ok(pt) = decrypt_cipher_blob(record_key, "lastName", bytes) {
-                        if let Ok(s) = std::str::from_utf8(&pt) {
-                            let t = s.trim();
-                            if !t.is_empty() {
-                                nick.last_name = Some(t.to_owned());
-                            }
-                        }
-                    }
-                }
-                "avatar" | "avatarData" => {
-                    if let Ok(pt) = decrypt_cipher_blob(record_key, fname, bytes) {
-                        if !pt.is_empty() && pt.len() <= MAX_AVATAR_BYTES {
-                            nick.avatar_bytes = Some(pt);
-                        }
-                    } else if let Ok(v) = plist::from_bytes::<plist::Value>(bytes) {
-                        if let Some(d) = v.as_dictionary() {
-                            if let (Some(iv), Some(tag)) = (
-                                d.get("i").or_else(|| d.get("IV")).and_then(plist::Value::as_data),
-                                d.get("t").or_else(|| d.get("tag")).and_then(plist::Value::as_data),
-                            ) {
-                                avatar_iv_tag = Some((iv.to_vec(), tag.to_vec()));
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(asset) = &val.asset_value {
-            if fname.to_ascii_lowercase().contains("avatar") || avatar_asset_raw.is_none() {
-                avatar_asset_raw = fetch_public_asset_bytes(asset);
-            }
-        }
-    }
-
-    if nick.avatar_bytes.is_none() {
-        if let Some(raw_asset) = avatar_asset_raw {
-            if let Some((iv, tag)) = avatar_iv_tag {
-                if let Ok(pt) =
-                    decrypt_nickname_field_with_key(record_key, "avatar", &iv, &raw_asset, &tag)
-                {
-                    nick.avatar_bytes = Some(pt);
-                }
-            } else if let Ok(pt) = decrypt_cipher_blob(record_key, "avatar", &raw_asset) {
-                nick.avatar_bytes = Some(pt);
-            } else if looks_like_image(&raw_asset) {
-                nick.avatar_bytes = Some(raw_asset);
-            }
-        }
-    }
-
-    Ok(nick)
+    decode_nickname_record_with_fetcher(&record, record_key, fetch_public_asset_bytes)
 }
 
 #[cfg(test)]
@@ -622,5 +761,160 @@ mod tests {
         assert_eq!(nick.first_name.as_deref(), Some("Jane"));
         assert_eq!(nick.last_name.as_deref(), Some("Doe"));
         assert_eq!(nick.avatar_bytes.as_deref(), Some(fake_png.as_slice()));
+        assert_eq!(
+            detect_avatar_media_type(nick.avatar_bytes.as_deref().unwrap())
+                .unwrap()
+                .extension,
+            "png"
+        );
+    }
+
+    #[test]
+    fn decode_nickname_record_handles_nskeyed_avatar_asset_and_fails_closed_on_wrong_key() {
+        use crate::cloudkit_proto::{
+            record::{
+                field::{Identifier as RecordFieldIdentifier, Value as RecordFieldValue},
+                Field as RecordField,
+            },
+            Asset, Record,
+        };
+
+        // 1. NSKeyedArchiver IMNickname with nested IMNicknameAvatarImage + displayName fallback.
+        let mut avatar_obj = plist::Dictionary::new();
+        let fake_heic = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heic".to_vec();
+        avatar_obj.insert("imageData".into(), plist::Value::Data(fake_heic.clone()));
+
+        let mut root_obj = plist::Dictionary::new();
+        root_obj.insert("displayName".into(), plist::Value::String("Ada Lovelace".into()));
+        root_obj.insert("avatarImage".into(), plist::Value::Uid(plist::Uid::new(2)));
+
+        let mut top = plist::Dictionary::new();
+        top.insert("root".into(), plist::Value::Uid(plist::Uid::new(1)));
+
+        let mut archive = plist::Dictionary::new();
+        archive.insert("$archiver".into(), plist::Value::String("NSKeyedArchiver".into()));
+        archive.insert("$version".into(), plist::Value::Integer(100_000.into()));
+        archive.insert("$top".into(), plist::Value::Dictionary(top));
+        archive.insert(
+            "$objects".into(),
+            plist::Value::Array(vec![
+                plist::Value::String("$null".into()),
+                plist::Value::Dictionary(root_obj),
+                plist::Value::Dictionary(avatar_obj),
+            ]),
+        );
+        let mut archive_bytes = Vec::new();
+        plist::to_writer_binary(&mut archive_bytes, &plist::Value::Dictionary(archive)).unwrap();
+
+        let nk = [0x5Au8; 16];
+        let keys = derive_nickname_keys(&nk).unwrap();
+        let iv = [0x11u8; 12];
+        let (ct, tag) = encrypt_nickname_field(&keys, "encryptedData", &iv, &archive_bytes).unwrap();
+        let mut env = plist::Dictionary::new();
+        env.insert("c".into(), plist::Value::Data(ct));
+        env.insert("i".into(), plist::Value::Data(iv.to_vec()));
+        env.insert("t".into(), plist::Value::Data(tag.to_vec()));
+        let mut env_bytes = Vec::new();
+        plist::to_writer_binary(&mut env_bytes, &plist::Value::Dictionary(env)).unwrap();
+
+        let rec = Record {
+            record_field: vec![RecordField {
+                identifier: Some(RecordFieldIdentifier {
+                    name: Some("encryptedData".into()),
+                }),
+                value: Some(RecordFieldValue {
+                    bytes_value: Some(env_bytes),
+                    ..Default::default()
+                }),
+            }],
+            ..Default::default()
+        };
+
+        let decoded = decode_nickname_record(&rec, &nk).unwrap();
+        assert_eq!(decoded.first_name.as_deref(), Some("Ada"));
+        assert_eq!(decoded.last_name.as_deref(), Some("Lovelace"));
+        assert_eq!(decoded.avatar_bytes.as_deref(), Some(fake_heic.as_slice()));
+        assert_eq!(
+            detect_avatar_media_type(&fake_heic).unwrap().mime_type,
+            "image/heic"
+        );
+
+        // Wrong key MUST fail closed instead of returning empty SharedNickname::default().
+        let wrong_nk = [0xA5u8; 16];
+        assert!(decode_nickname_record(&rec, &wrong_nk).is_err());
+
+        // 2. Separate avatar IV/tag metadata + inline encrypted Asset roundtrips cleanly
+        //    and rejects tampered asset bytes instead of returning raw ciphertext.
+        let fake_jpeg = b"\xFF\xD8\xFF\xE0\x00\x10JFIF".to_vec();
+        let av_iv = [0x22u8; 12];
+        let (av_ct, av_tag) = encrypt_nickname_field(&keys, "avatar", &av_iv, &fake_jpeg).unwrap();
+        let mut av_meta = plist::Dictionary::new();
+        av_meta.insert("i".into(), plist::Value::Data(av_iv.to_vec()));
+        av_meta.insert("t".into(), plist::Value::Data(av_tag.to_vec()));
+        let mut av_meta_bytes = Vec::new();
+        plist::to_writer_binary(&mut av_meta_bytes, &plist::Value::Dictionary(av_meta)).unwrap();
+
+        let asset_rec = Record {
+            record_field: vec![
+                RecordField {
+                    identifier: Some(RecordFieldIdentifier {
+                        name: Some("avatar".into()),
+                    }),
+                    value: Some(RecordFieldValue {
+                        bytes_value: Some(av_meta_bytes.clone()),
+                        ..Default::default()
+                    }),
+                },
+                RecordField {
+                    identifier: Some(RecordFieldIdentifier {
+                        name: Some("avatarAsset".into()),
+                    }),
+                    value: Some(RecordFieldValue {
+                        asset_value: Some(Asset {
+                            data: Some(av_ct.clone()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+        let av_decoded = decode_nickname_record(&asset_rec, &nk).unwrap();
+        assert_eq!(av_decoded.avatar_bytes.as_deref(), Some(fake_jpeg.as_slice()));
+
+        // Tampered asset ciphertext must fail closed.
+        let mut bad_ct = av_ct;
+        bad_ct[0] ^= 0xFF;
+        let bad_asset_rec = Record {
+            record_field: vec![
+                RecordField {
+                    identifier: Some(RecordFieldIdentifier {
+                        name: Some("avatar".into()),
+                    }),
+                    value: Some(RecordFieldValue {
+                        bytes_value: Some(av_meta_bytes),
+                        ..Default::default()
+                    }),
+                },
+                RecordField {
+                    identifier: Some(RecordFieldIdentifier {
+                        name: Some("avatarAsset".into()),
+                    }),
+                    value: Some(RecordFieldValue {
+                        asset_value: Some(Asset {
+                            data: Some(bad_ct),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(decode_nickname_record(&bad_asset_rec, &nk).is_err());
+
+        // Malformed bplist fails gracefully without panicking.
+        assert!(parse_nickname_bplist(b"not a plist").is_err());
     }
 }

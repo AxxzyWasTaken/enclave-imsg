@@ -1398,6 +1398,80 @@ pub fn select_and_encode_messages3_pcs_key(keys: &[PcsServiceKey]) -> Result<Vec
     encode_validated_pcs_key(&chosen.raw_v_data)
 }
 
+/// Select and validate ALL distinct Messages3 (`iMessage`) PCS service keys
+/// across key rotations, encoded in canonical 96-byte format and deduplicated
+/// by private scalar.
+pub fn select_all_messages3_pcs_keys(keys: &[PcsServiceKey]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut seen_scalars: Vec<&[u8]> = Vec::new();
+    for k in keys {
+        let lower = k.service_name.to_ascii_lowercase();
+        let is_msg3 = k.service_id == Some(PCS_SERVICE_MESSAGES3)
+            || lower.contains("imessage")
+            || lower.contains("messages3")
+            || lower.contains("messages");
+        if !is_msg3 {
+            continue;
+        }
+        if seen_scalars.iter().any(|s| *s == k.private_scalar.as_slice()) {
+            continue;
+        }
+        if let Ok(canonical) = encode_validated_pcs_key(&k.raw_v_data) {
+            seen_scalars.push(&k.private_scalar);
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+/// Choose the best recovered PCS service key for a live CloudKit zone by
+/// checking which candidate unwraps `zone_pi` (and preferring any candidate
+/// whose unwrapped zone identities also unwrap `record_template_pi`, handling
+/// multi-generation PCS key rotation cleanly).
+pub fn select_best_messages3_pcs_key_for_zone(
+    pcs_keys: &[PcsServiceKey],
+    zone_pi: &[u8],
+    record_template_pi: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    let mut prioritized: Vec<&PcsServiceKey> = Vec::with_capacity(pcs_keys.len());
+    for k in pcs_keys {
+        let lower = k.service_name.to_ascii_lowercase();
+        if k.service_id == Some(PCS_SERVICE_MESSAGES3)
+            || lower.contains("imessage")
+            || lower.contains("messages3")
+            || lower.contains("messages")
+        {
+            prioritized.push(k);
+        }
+    }
+    for k in pcs_keys {
+        if !prioritized.iter().any(|p| std::ptr::eq(*p, k)) {
+            prioritized.push(k);
+        }
+    }
+
+    let mut fallback_zone_only: Option<Vec<u8>> = None;
+    for cand in prioritized {
+        let Ok(unwrapped) = crate::pcs_zone::unwrap_zone_all(zone_pi, &cand.private_scalar) else {
+            continue;
+        };
+        let Ok(canonical) = encode_validated_pcs_key(&cand.raw_v_data) else {
+            continue;
+        };
+        if let Some(tpl) = record_template_pi {
+            if unwrapped.unwrap_record_template(tpl).is_ok() {
+                return Some(canonical);
+            }
+            if fallback_zone_only.is_none() {
+                fallback_zone_only = Some(canonical);
+            }
+        } else {
+            return Some(canonical);
+        }
+    }
+    fallback_zone_only
+}
+
 /// Validate raw PCS key bytes via [`crate::pcs_zone::parse_pcs_private_key`] and
 /// encode them into canonical 96-byte `pub_x(32) || pub_y(32) || priv_scalar(32)`
 /// bytes suitable for saving to `pcs_messages3.bin`.
@@ -2239,9 +2313,10 @@ pub fn recover_messages3_pcs_key_with_pet(
     }
 
     // 8. Select & cryptographically verify the Messages3 PCS service key directly
-    //    against live `messageManateeZone` `protectionInfo` when reachable so rotated
-    //    keys or multi-key PCSIdentity blobs pick the exact active decryption key.
-    let live_msg_zone_pi: Option<Vec<u8>> = client
+    //    against live `messageManateeZone` `protectionInfo` (and its
+    //    `recordProtectionInfo` template when present) so rotated keys or
+    //    multi-key PCSIdentity blobs pick the exact active decryption key.
+    let live_msg_zone_pis: Option<(Vec<u8>, Option<Vec<u8>>)> = client
         .cloudkit_messages_client()
         .ok()
         .and_then(|mut msg_ck| {
@@ -2251,32 +2326,16 @@ pub fn recover_messages3_pcs_key_with_pet(
             let zone = msg_ck
                 .fetch_zone(anisette, crate::cloud_records::MESSAGE_MANATEE_ZONE, &owner)
                 .ok()?;
-            zone.protection_info.and_then(|p| p.protection_info)
+            let zpi = zone.protection_info.and_then(|p| p.protection_info)?;
+            let rpi = zone.record_protection_info.and_then(|p| p.protection_info);
+            Some((zpi, rpi))
         });
 
-    if let Some(ref zone_pi) = live_msg_zone_pi {
-        let mut prioritized: Vec<&PcsServiceKey> = Vec::with_capacity(pcs_keys.len());
-        for k in &pcs_keys {
-            let lower = k.service_name.to_ascii_lowercase();
-            if k.service_id == Some(PCS_SERVICE_MESSAGES3)
-                || lower.contains("imessage")
-                || lower.contains("messages3")
-                || lower.contains("messages")
-            {
-                prioritized.push(k);
-            }
-        }
-        for k in &pcs_keys {
-            if !prioritized.iter().any(|p| std::ptr::eq(*p, k)) {
-                prioritized.push(k);
-            }
-        }
-        for cand in prioritized {
-            if crate::pcs_zone::unwrap_zone(zone_pi, &cand.private_scalar).is_ok() {
-                if let Ok(canonical) = encode_validated_pcs_key(&cand.raw_v_data) {
-                    return Ok(canonical);
-                }
-            }
+    if let Some((ref zone_pi, ref rec_pi)) = live_msg_zone_pis {
+        if let Some(canonical) =
+            select_best_messages3_pcs_key_for_zone(&pcs_keys, zone_pi, rec_pi.as_deref())
+        {
+            return Ok(canonical);
         }
     }
 
@@ -2289,7 +2348,7 @@ pub fn recover_messages3_pcs_key_with_pet(
         IMessageError::CloudKit(format!(
             "{e} (decrypted {decrypted_item_total} CKKS item(s), {} candidate PCS key(s), live_zone_pi={}, sample={svc_ids:?})",
             pcs_keys.len(),
-            live_msg_zone_pi.is_some()
+            live_msg_zone_pis.is_some()
         ))
     })
 }
@@ -3222,5 +3281,58 @@ mod tests {
         let (out_x, out_d) = crate::pcs_zone::parse_pcs_private_key(&msg3_key).unwrap();
         assert_eq!(out_x, pcs_pub_x);
         assert_eq!(out_d, pcs_priv);
+    }
+
+    #[test]
+    fn select_best_messages3_key_prefers_rotated_key_matching_zone_and_template() {
+        let mk_pcs_key = |name: &str, scalar: [u8; 32]| -> PcsServiceKey {
+            let pub_uncomp = crate::p256::public_from_scalar(&scalar);
+            let mut raw = Vec::with_capacity(96);
+            raw.extend_from_slice(&pub_uncomp[1..33]);
+            raw.extend_from_slice(&pub_uncomp[33..65]);
+            raw.extend_from_slice(&scalar);
+            PcsServiceKey {
+                service_name: name.into(),
+                service_id: Some(PCS_SERVICE_MESSAGES3),
+                public_x: pub_uncomp[1..33].to_vec(),
+                private_scalar: scalar.to_vec(),
+                raw_v_data: raw,
+            }
+        };
+
+        let svc_old = [0x13u8; 32];
+        let svc_new = [0x29u8; 32];
+        let svc_new_pub = crate::p256::public_from_scalar(&svc_new);
+
+        let zone_id1 = [0x41u8; 32];
+        let zone_id2 = [0x57u8; 32];
+        let zone_id2_pub = crate::p256::public_from_scalar(&zone_id2);
+        let zone_master = [0x88u8; 32];
+        let tpl_key = [0x99u8; 32];
+
+        let zone_pi = crate::pcs_zone::wrap_zone_multi(
+            &zone_master,
+            &[&zone_id1[..], &zone_id2[..]],
+            &[svc_new_pub.as_slice()],
+            5,
+        )
+        .unwrap();
+        let rec_tpl = crate::pcs_zone::wrap_record(&tpl_key, &zone_id2_pub).unwrap();
+
+        let keys = vec![
+            mk_pcs_key("PCS iMessage - old", svc_old),
+            mk_pcs_key("PCS iMessage - rotated", svc_new),
+            mk_pcs_key("PCS iMessage - rotated-dup", svc_new),
+        ];
+
+        // select_all_messages3_pcs_keys returns both distinct rotated keys (deduplicated).
+        let all = select_all_messages3_pcs_keys(&keys);
+        assert_eq!(all.len(), 2);
+
+        // Zone + template selection picks `svc_new` even though `svc_old` appears first.
+        let best = select_best_messages3_pcs_key_for_zone(&keys, &zone_pi, Some(&rec_tpl))
+            .expect("rotated service key must unwrap zone and template");
+        let (_, chosen_d) = crate::pcs_zone::parse_pcs_private_key(&best).unwrap();
+        assert_eq!(chosen_d, svc_new);
     }
 }

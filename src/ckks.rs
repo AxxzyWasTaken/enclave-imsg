@@ -675,6 +675,23 @@ pub fn find_pcs_service_key<'a>(
     keys.iter().find(|k| k.service_name.starts_with(prefix))
 }
 
+/// Find all distinct PCS service keys whose `service_name` starts with `prefix`
+/// across PCS key rotations (deduplicated by private scalar).
+pub fn find_all_pcs_service_keys<'a>(
+    keys: &'a [PcsServiceKey],
+    prefix: &str,
+) -> Vec<&'a PcsServiceKey> {
+    let mut out: Vec<&'a PcsServiceKey> = Vec::new();
+    for k in keys {
+        if k.service_name.starts_with(prefix)
+            && !out.iter().any(|prev| prev.private_scalar == k.private_scalar)
+        {
+            out.push(k);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,5 +929,26 @@ mod tests {
             enc.aad_fields.get("customDouble").map(Vec::as_slice),
             Some(&42u64.to_le_bytes()[..])
         );
+    }
+
+    #[test]
+    fn find_all_pcs_service_keys_returns_rotated_generations_deduplicated() {
+        let mk = |name: &str, scalar_byte: u8| PcsServiceKey {
+            service_name: name.into(),
+            service_id: Some(10),
+            public_x: vec![scalar_byte; 32],
+            private_scalar: vec![scalar_byte; 32],
+            raw_v_data: vec![scalar_byte; 96],
+        };
+        let keys = vec![
+            mk("PCS iMessage - gen1", 0x11),
+            mk("PCS Photos - gen1", 0x22),
+            mk("PCS iMessage - gen2", 0x33),
+            mk("PCS iMessage - gen1-dup", 0x11),
+        ];
+        let matched = find_all_pcs_service_keys(&keys, "PCS iMessage");
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].private_scalar, vec![0x11; 32]);
+        assert_eq!(matched[1].private_scalar, vec![0x33; 32]);
     }
 }

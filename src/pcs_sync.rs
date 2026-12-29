@@ -105,43 +105,73 @@ pub fn recover_pcs_private_key(
     response: &Response,
     candidate_tlk: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let mut tlk_record = None;
-    let mut class_c_record = None;
+    let keys = recover_all_pcs_private_keys(response, candidate_tlk)?;
+    keys.into_iter()
+        .next()
+        .ok_or_else(|| shape_err("no PCS private key material found in direct response"))
+}
+
+/// Recover ALL PCS P-256 `(public_x, private_scalar)` keypairs from a direct
+/// response across rotated TLKs, multiple class keys, and multiple PCS identity
+/// items.
+pub fn recover_all_pcs_private_keys(
+    response: &Response,
+    candidate_tlk: &[u8],
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut tlk_records = Vec::new();
+    let mut class_records = Vec::new();
     for transport in &response.synckeys {
         let record = transport_record(transport)?;
         match field_string(&record, "class").as_deref() {
-            Some("tlk") => tlk_record = Some(record),
-            Some("classC") => class_c_record = Some(record),
+            Some("tlk") => tlk_records.push(record),
+            Some("classC") | Some("classA") => class_records.push(record),
             _ => {}
         }
     }
-    let tlk_record = tlk_record.ok_or_else(|| shape_err("missing TLK synckey"))?;
-    let class_c_record = class_c_record.ok_or_else(|| shape_err("missing classC synckey"))?;
+    if tlk_records.is_empty() {
+        return Err(shape_err("missing TLK synckey"));
+    }
+    if class_records.is_empty() {
+        return Err(shape_err("missing classC synckey"));
+    }
 
-    unwrap_tlk_candidate(&wrapped_key(&tlk_record)?, candidate_tlk)?;
-    if reference_uuid(&class_c_record, "parentkeyref")? != record_uuid(&tlk_record)? {
+    let mut verified_tlk_uuids: Vec<String> = Vec::new();
+    let mut last_tlk_err: Option<IMessageError> = None;
+    for tlk_record in &tlk_records {
+        match unwrap_tlk_candidate(&wrapped_key(tlk_record)?, candidate_tlk) {
+            Ok(()) => verified_tlk_uuids.push(record_uuid(tlk_record)?),
+            Err(e) => last_tlk_err = Some(e),
+        }
+    }
+    if verified_tlk_uuids.is_empty() {
+        return Err(last_tlk_err.unwrap_or_else(|| {
+            IMessageError::Crypto("TLK candidate does not reproduce itself".into())
+        }));
+    }
+
+    let tlk_siv = SivKey(candidate_tlk.to_vec());
+    let mut class_keys: BTreeMap<String, SivKey> = BTreeMap::new();
+    for class_rec in &class_records {
+        let Ok(parent_uuid) = reference_uuid(class_rec, "parentkeyref") else {
+            continue;
+        };
+        if !verified_tlk_uuids.iter().any(|u| u == &parent_uuid) {
+            continue;
+        }
+        let unwrapped = tlk_siv.decrypt(&wrapped_key(class_rec)?)?;
+        if unwrapped.len() != 64 {
+            return Err(IMessageError::Crypto("class key is not 64 bytes".into()));
+        }
+        class_keys.insert(record_uuid(class_rec)?, SivKey(unwrapped));
+    }
+    if class_keys.is_empty() {
         return Err(shape_err("classC does not wrap to the recovered TLK"));
     }
-    let class_c = SivKey(candidate_tlk.to_vec()).decrypt(&wrapped_key(&class_c_record)?)?;
-    if class_c.len() != 64 {
-        return Err(IMessageError::Crypto("classC key is not 64 bytes".into()));
+
+    if response.items.is_empty() {
+        return Err(shape_err("response has no PCS identity"));
     }
 
-    let identity = response
-        .items
-        .first()
-        .ok_or_else(|| shape_err("response has no PCS identity"))?;
-    let item = transport_record(
-        identity
-            .item
-            .as_ref()
-            .ok_or_else(|| shape_err("PCS identity has no item"))?,
-    )?;
-    if reference_uuid(&item, "parentkeyref")? != record_uuid(&class_c_record)? {
-        return Err(shape_err("item does not wrap to classC"));
-    }
-
-    let mut aad_fields = BTreeMap::new();
     const SKIP: &[&str] = &[
         "gen",
         "pcspublickey",
@@ -154,55 +184,125 @@ pub fn recover_pcs_private_key(
         "wrappedkey",
         "encver",
     ];
-    for record_field in &item.record_field {
-        let Some(name) = record_field.identifier.as_ref().and_then(|id| id.name.as_deref()) else {
+
+    let mut recovered: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut last_item_err: Option<IMessageError> = None;
+
+    for identity in &response.items {
+        let Some(item_transport) = identity.item.as_ref() else {
+            last_item_err = Some(shape_err("PCS identity has no item"));
             continue;
         };
-        if SKIP.contains(&name) || name.starts_with("server_") {
+        let item = match transport_record(item_transport) {
+            Ok(rec) => rec,
+            Err(e) => {
+                last_item_err = Some(e);
+                continue;
+            }
+        };
+        let parent_uuid = match reference_uuid(&item, "parentkeyref") {
+            Ok(u) => u,
+            Err(e) => {
+                last_item_err = Some(e);
+                continue;
+            }
+        };
+        let Some(class_key) = class_keys.get(&parent_uuid) else {
+            last_item_err = Some(shape_err("item does not wrap to classC"));
             continue;
+        };
+
+        let mut aad_fields = BTreeMap::new();
+        for record_field in &item.record_field {
+            let Some(name) = record_field.identifier.as_ref().and_then(|id| id.name.as_deref())
+            else {
+                continue;
+            };
+            if SKIP.contains(&name) || name.starts_with("server_") {
+                continue;
+            }
+            let Some(value) = &record_field.value else { continue };
+            if let Some(string) = &value.string_value {
+                aad_fields.insert(name.to_string(), string.as_bytes().to_vec());
+            } else if let Some(bytes) = &value.bytes_value {
+                aad_fields.insert(name.to_string(), bytes.clone());
+            } else if let Some(integer) = value.signed_value {
+                aad_fields.insert(name.to_string(), integer.to_le_bytes().to_vec());
+            } else if let Some(double) = value.double_value {
+                aad_fields.insert(name.to_string(), (double as u64).to_le_bytes().to_vec());
+            } else if let Some(date) = &value.date_value {
+                if let Some(t) = date.time {
+                    let rfc3339 = crate::ckks::format_unix_rfc3339_secs(t.trunc() as i64);
+                    aad_fields.insert(name.to_string(), rfc3339.into_bytes());
+                }
+            }
         }
-        let Some(value) = &record_field.value else { continue };
-        if let Some(string) = &value.string_value {
-            aad_fields.insert(name.to_string(), string.as_bytes().to_vec());
-        } else if let Some(bytes) = &value.bytes_value {
-            aad_fields.insert(name.to_string(), bytes.clone());
-        } else if let Some(integer) = value.signed_value {
-            aad_fields.insert(name.to_string(), integer.to_le_bytes().to_vec());
-        } else if let Some(double) = value.double_value {
-            aad_fields.insert(name.to_string(), (double as u64).to_le_bytes().to_vec());
-        } else if let Some(date) = &value.date_value {
-            if let Some(t) = date.time {
-                let rfc3339 = crate::ckks::format_unix_rfc3339_secs(t.trunc() as i64);
-                aad_fields.insert(name.to_string(), rfc3339.into_bytes());
+
+        let encrypted = EncItem {
+            uuid: record_uuid(&item)?,
+            gen: field_i64(&item, "gen").unwrap_or(0),
+            pcspublickey: field_bytes(&item, "pcspublickey"),
+            data: match field_bytes(&item, "data") {
+                Some(d) => d,
+                None => {
+                    last_item_err = Some(shape_err("item has no data"));
+                    continue;
+                }
+            },
+            pcsservice: field_i64(&item, "pcsservice"),
+            pcspublicidentity: field_bytes(&item, "pcspublicidentity"),
+            parent_key_id: parent_uuid,
+            wrappedkey: match field_string(&item, "wrappedkey") {
+                Some(w) => w,
+                None => {
+                    last_item_err = Some(shape_err("item has no wrappedkey"));
+                    continue;
+                }
+            },
+            encver: field_i64(&item, "encver").unwrap_or(1),
+            aad_fields,
+        };
+        let plaintext = match encrypted.decrypt(class_key) {
+            Ok(pt) => pt,
+            Err(e) => {
+                last_item_err = Some(e);
+                continue;
+            }
+        };
+        let plist = plist::from_bytes::<plist::Value>(&plaintext)
+            .map_err(|error| shape_err(format!("item plist: {}", error)))?;
+        let dictionary = plist
+            .into_dictionary()
+            .ok_or_else(|| shape_err("item plist is not a dictionary"))?;
+        let dictionary = crate::keychain_items::decrypt_entry(&dictionary, class_key)?;
+        let key_der = dictionary
+            .get("v_Data")
+            .and_then(|value| value.as_data())
+            .ok_or_else(|| shape_err("item has no v_Data"))?;
+        let parsed = crate::pcs_zone::parse_all_pcs_private_keys(key_der);
+        if parsed.is_empty() {
+            match crate::pcs_zone::parse_pcs_private_key(key_der) {
+                Ok(pair) => {
+                    if !recovered.iter().any(|(_, d)| d == &pair.1) {
+                        recovered.push(pair);
+                    }
+                }
+                Err(e) => last_item_err = Some(e),
+            }
+        } else {
+            for pair in parsed {
+                if !recovered.iter().any(|(_, d)| d == &pair.1) {
+                    recovered.push(pair);
+                }
             }
         }
     }
 
-    let encrypted = EncItem {
-        uuid: record_uuid(&item)?,
-        gen: field_i64(&item, "gen").unwrap_or(0),
-        pcspublickey: field_bytes(&item, "pcspublickey"),
-        data: field_bytes(&item, "data").ok_or_else(|| shape_err("item has no data"))?,
-        pcsservice: field_i64(&item, "pcsservice"),
-        pcspublicidentity: field_bytes(&item, "pcspublicidentity"),
-        parent_key_id: record_uuid(&class_c_record)?,
-        wrappedkey: field_string(&item, "wrappedkey")
-            .ok_or_else(|| shape_err("item has no wrappedkey"))?,
-        encver: field_i64(&item, "encver").unwrap_or(1),
-        aad_fields,
-    };
-    let plaintext = encrypted.decrypt(&SivKey(class_c.clone()))?;
-    let plist = plist::from_bytes::<plist::Value>(&plaintext)
-        .map_err(|error| shape_err(format!("item plist: {}", error)))?;
-    let dictionary = plist
-        .into_dictionary()
-        .ok_or_else(|| shape_err("item plist is not a dictionary"))?;
-    let dictionary = crate::keychain_items::decrypt_entry(&dictionary, &SivKey(class_c))?;
-    let key_der = dictionary
-        .get("v_Data")
-        .and_then(|value| value.as_data())
-        .ok_or_else(|| shape_err("item has no v_Data"))?;
-    crate::pcs_zone::parse_pcs_private_key(key_der)
+    if recovered.is_empty() {
+        return Err(last_item_err
+            .unwrap_or_else(|| shape_err("no PCS private key material found in direct response")));
+    }
+    Ok(recovered)
 }
 
 #[cfg(test)]
@@ -415,5 +515,42 @@ mod tests {
         let (response, _, _) = fixture();
         let error = recover_pcs_private_key(&response, &[0x44; 64]);
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn recovers_multiple_identities_across_rotated_synckeys() {
+        let (mut response, pub1, priv1) = fixture();
+        let other_tlk = [0x99u8; 64];
+        let other_class_c = [0x88u8; 64];
+        // Prepend/append unrelated rotated TLK and classC synckeys that should not break recovery.
+        response.synckeys.push(transport(&sync_record(
+            "old-tlk-uuid",
+            "tlk",
+            &SivKey(other_tlk.to_vec()).encrypt(&other_tlk).unwrap(),
+            None,
+        )));
+        response.synckeys.push(transport(&sync_record(
+            "old-class-c-uuid",
+            "classC",
+            &SivKey(other_tlk.to_vec()).encrypt(&other_class_c).unwrap(),
+            Some("old-tlk-uuid"),
+        )));
+
+        // Add a second PCS identity item under the active classC key.
+        let priv2: Vec<u8> = (64u8..96).collect();
+        let pub2 = crate::p256::public_x_from_scalar(&priv2);
+        response.items.push(DirectPcsIdentity {
+            item: Some(transport(&item_record(&pub2, &priv2))),
+            pcs_service: Some(PcsService {
+                service_identifier: Some(10),
+                public_key: Some(pub2.clone()),
+                zone: Some("ProtectedCloudStorage".into()),
+            }),
+        });
+
+        let all = recover_all_pcs_private_keys(&response, &TLK).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0], (pub1, priv1));
+        assert_eq!(all[1], (pub2, priv2));
     }
 }
