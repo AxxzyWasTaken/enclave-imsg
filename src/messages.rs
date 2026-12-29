@@ -2552,6 +2552,8 @@ pub enum ReceivedEvent {
     /// `com.apple.private.alloy.facetime.video`) or QuickRelay allocation
     /// (`com.apple.private.alloy.quickrelay`) event.
     FaceTime(crate::facetime::FaceTimeEvent),
+    /// Incoming SMS/MMS Text Message Forwarding event on `com.apple.private.alloy.sms`.
+    SmsRelay(crate::sms_reg::SmsRelayEvent),
     Unknown {
         command: i64,
         raw: plist::Dictionary,
@@ -4399,6 +4401,174 @@ impl Messenger {
         Ok(guid)
     }
 
+    // -----------------------------------------------------------------------
+    // SMS / MMS Text Message Forwarding (com.apple.private.alloy.sms)
+    // -----------------------------------------------------------------------
+
+    /// Return `true` when the active APNs courier is subscribed to `com.apple.private.alloy.sms`.
+    pub fn sms_relay_subscribed(&self) -> bool {
+        self.courier
+            .enabled_topics()
+            .iter()
+            .any(|t| t == TOPIC_SMS_RELAY)
+    }
+
+    /// Discover sibling own-account devices (e.g. paired iPhone) registered on
+    /// `com.apple.private.alloy.sms` via `c = 96` `id-query` under `com.apple.madrid`.
+    ///
+    /// Deduplicates by `push_token` and excludes this device's own push token.
+    pub fn query_sms_relay_devices(
+        &mut self,
+        signer: &IdSigningKey<'_>,
+    ) -> Result<Vec<DeviceTarget>> {
+        let uris = self.build_send_query_uris(&[]);
+        let raw = self.query_devices_for_service(TOPIC_SMS_RELAY, TOPIC_MADRID, &uris, signer)?;
+        let own_tok = self.courier.token().to_vec();
+        Ok(deduplicate_targets(&raw, &own_tok)
+            .into_iter()
+            .cloned()
+            .collect())
+    }
+
+    /// Probe live Text Message Forwarding readiness by checking APNs topic
+    /// subscription and querying `com.apple.private.alloy.sms` sibling devices.
+    ///
+    /// Note: discovering a sibling iPhone on `com.apple.private.alloy.sms` does
+    /// not guarantee the user has toggled Text Message Forwarding on in iOS
+    /// Settings; callers should track pairing confirmation via
+    /// [`crate::sms_reg::SmsRelayStateMachine`].
+    pub fn check_sms_relay_readiness(
+        &mut self,
+        signer: &IdSigningKey<'_>,
+    ) -> Result<crate::sms_reg::SmsRelayCapabilityReport> {
+        let subscribed = self.sms_relay_subscribed();
+        let targets = self.query_sms_relay_devices(signer)?;
+        let devices: Vec<crate::sms_reg::SmsRelayDevice> = targets
+            .iter()
+            .map(crate::sms_reg::SmsRelayDevice::from_device_target)
+            .collect();
+        let mut sm = crate::sms_reg::SmsRelayStateMachine::new();
+        sm.update_discovered_devices(devices);
+        Ok(sm.capability_report(subscribed))
+    }
+
+    /// Send a `c = 142` Text Message Forwarding pairing/enable request on
+    /// `com.apple.private.alloy.sms` (`v = 1850`) to discovered sibling iPhone(s).
+    /// Returns the correlation `request_guid`.
+    pub fn request_sms_relay_enable(
+        &mut self,
+        device_name: Option<&str>,
+        relay_targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let deduped = deduplicate_targets(relay_targets, self.courier.token());
+        if deduped.is_empty() {
+            return Err(IMessageError::Protocol(
+                "cannot request SMS Text Message Forwarding: no paired iPhone found on \
+                 com.apple.private.alloy.sms (sign in with the same Apple ID on your iPhone \
+                 and enable Settings -> Messages -> Text Message Forwarding)"
+                    .into(),
+            ));
+        }
+        let (uuid_bytes, guid) = random_uuid();
+        let inner = crate::sms_reg::encode_enable_request_payload(&guid, device_name);
+        let extras = vec![(
+            "v".into(),
+            BValue::UInt(crate::sms_reg::SMS_RELAY_OUTER_VERSION),
+        )];
+        let sent = self.send_encrypted_command_on_topic_detailed(
+            TOPIC_SMS_RELAY,
+            crate::sms_reg::CMD_SMS_ENABLE_REQUEST,
+            &uuid_bytes,
+            relay_targets,
+            false,
+            &extras,
+            |_| Ok(Some(inner.clone())),
+        )?;
+        if sent.is_empty() {
+            return Err(IMessageError::Protocol(
+                "cannot request SMS Text Message Forwarding: all relay targets were filtered \
+                 by minimum encryption policy"
+                    .into(),
+            ));
+        }
+        Ok(guid)
+    }
+
+    /// Send an outbound SMS (`c = 143`) or MMS (`c = 144`) through paired sibling
+    /// iPhone relay target(s) on `com.apple.private.alloy.sms` (`v = 1850`).
+    ///
+    /// Automatically selects `c = 144` when `msg.requires_mms()` is true (group SMS,
+    /// subject, media parts, or `> 160` characters). Never affects `com.apple.madrid`
+    /// iMessage state or ratchets.
+    pub fn send_sms_relay_message(
+        &mut self,
+        msg: &crate::sms_reg::OutgoingSmsMessage,
+        relay_targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let deduped = deduplicate_targets(relay_targets, self.courier.token());
+        if deduped.is_empty() {
+            return Err(IMessageError::Protocol(
+                "cannot send SMS/MMS: iPhone Text Message Forwarding is not paired \
+                 (no sibling iPhone targets on com.apple.private.alloy.sms; enable \
+                 Settings -> Messages -> Text Message Forwarding on your iPhone)"
+                    .into(),
+            ));
+        }
+        let inner = msg.encode_inner_bplist()?;
+        let uuid_bytes = parse_uuid_bytes(&msg.guid).unwrap_or_else(|_| random_uuid().0);
+        let extras = vec![(
+            "v".into(),
+            BValue::UInt(crate::sms_reg::SMS_RELAY_OUTER_VERSION),
+        )];
+        let sent = self.send_encrypted_command_on_topic_detailed(
+            TOPIC_SMS_RELAY,
+            msg.command_id(),
+            &uuid_bytes,
+            relay_targets,
+            false,
+            &extras,
+            |_| Ok(Some(inner.clone())),
+        )?;
+        if sent.is_empty() {
+            return Err(IMessageError::Protocol(format!(
+                "cannot send SMS/MMS (guid={}): relay targets were filtered by minimum \
+                 encryption policy ({:?})",
+                msg.guid, self.min_encryption
+            )));
+        }
+        Ok(msg.guid.clone())
+    }
+
+    /// Send an SMS/MMS read receipt (`c = 147`, `v = 1850`) on `com.apple.private.alloy.sms`
+    /// to keep read state synchronized with paired iPhone(s).
+    pub fn send_sms_read_receipt(
+        &mut self,
+        guid: &str,
+        relay_targets: &[DeviceTarget],
+    ) -> Result<()> {
+        let deduped = deduplicate_targets(relay_targets, self.courier.token());
+        if deduped.is_empty() {
+            return Ok(());
+        }
+        let uuid_bytes = parse_uuid_bytes(guid).unwrap_or_else(|_| random_uuid().0);
+        let inner =
+            crate::sms_reg::encode_read_receipt_payload(guid, Some(&self.self_handle), None);
+        let extras = vec![(
+            "v".into(),
+            BValue::UInt(crate::sms_reg::SMS_RELAY_OUTER_VERSION),
+        )];
+        self.send_encrypted_command_on_topic_detailed(
+            TOPIC_SMS_RELAY,
+            crate::sms_reg::CMD_SMS_READ_RECEIPT,
+            &uuid_bytes,
+            relay_targets,
+            false,
+            &extras,
+            |_| Ok(Some(inner.clone())),
+        )?;
+        Ok(())
+    }
+
     /// Poll incoming APNs notifications for up to `timeout` without on-demand `id-query`.
     pub fn poll_messages(
         &mut self,
@@ -4408,6 +4578,7 @@ impl Messenger {
         self.poll_messages_with_signer(timeout, known_peers, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_notification(
         &mut self,
         notif: &ApnsNotification,
@@ -4416,10 +4587,29 @@ impl Messenger {
         ft_multi_hash: &[u8],
         ft_video_hash: &[u8],
         quickrelay_hash: &[u8],
+        sms_relay_hash: &[u8],
         signer: Option<&IdSigningKey<'_>>,
     ) -> Result<Option<ReceivedEvent>> {
         if notif.topic_hash == private_ids_hash {
             return Ok(parse_private_ids_control(&notif.payload));
+        }
+        if notif.topic_hash == sms_relay_hash {
+            return match self.handle_sms_relay_payload(&notif.payload, signer) {
+                Ok(ev) => Ok(ev),
+                Err(
+                    e @ (IMessageError::Io(_)
+                    | IMessageError::Apns(_)
+                    | IMessageError::Network(_)),
+                ) => Err(e),
+                Err(e) => {
+                    let (command, outer_keys) = extract_outer_plist_summary(&notif.payload);
+                    Ok(Some(ReceivedEvent::DecodeError {
+                        command,
+                        outer_keys,
+                        error: e.to_string(),
+                    }))
+                }
+            };
         }
         if notif.topic_hash == quickrelay_hash {
             return match crate::facetime::QuickRelayAllocation::from_plist_bytes(&notif.payload) {
@@ -4497,6 +4687,7 @@ impl Messenger {
         let ft_multi_hash = topic_sha1(TOPIC_FACETIME_MULTI);
         let ft_video_hash = topic_sha1(TOPIC_FACETIME_VIDEO);
         let quickrelay_hash = topic_sha1(TOPIC_QUICKRELAY);
+        let sms_relay_hash = topic_sha1(TOPIC_SMS_RELAY);
         let deadline = Instant::now() + timeout;
         let mut events = Vec::new();
 
@@ -4509,6 +4700,7 @@ impl Messenger {
                     &ft_multi_hash,
                     &ft_video_hash,
                     &quickrelay_hash,
+                    &sms_relay_hash,
                     signer,
                 )? {
                     events.push(ev);
@@ -4576,6 +4768,7 @@ impl Messenger {
                 &ft_multi_hash,
                 &ft_video_hash,
                 &quickrelay_hash,
+                &sms_relay_hash,
                 signer,
             )? {
                 events.push(ev);
@@ -5185,6 +5378,133 @@ impl Messenger {
                 },
             ))),
         }
+    }
+
+    fn handle_sms_relay_payload(
+        &mut self,
+        payload: &[u8],
+        signer: Option<&IdSigningKey<'_>>,
+    ) -> Result<Option<ReceivedEvent>> {
+        let val: plist::Value = plist::from_bytes(payload)
+            .map_err(|e| IMessageError::Plist(format!("SMS relay outer plist: {e}")))?;
+        let d = val
+            .as_dictionary()
+            .ok_or_else(|| IMessageError::Plist("SMS relay outer plist not a dict".into()))?;
+
+        let cmd = d
+            .get("c")
+            .and_then(plist::Value::as_signed_integer)
+            .unwrap_or(-1);
+        let uuid = d
+            .get("U")
+            .and_then(plist::Value::as_data)
+            .map(uuid_string)
+            .or_else(|| d.get("U").and_then(plist::Value::as_string).map(str::to_owned));
+        let sender = d
+            .get("sP")
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned);
+        let target_uri = d
+            .get("tP")
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned);
+        let sender_token = d.get("t").and_then(plist::Value::as_data).map(<[u8]>::to_vec);
+        let ts_ns = d.get("e").and_then(plist::Value::as_unsigned_integer);
+
+        if cmd == 255 {
+            let status = d
+                .get("s")
+                .and_then(plist::Value::as_signed_integer)
+                .unwrap_or(0);
+            return Ok(Some(ReceivedEvent::SendConfirm { uuid, status }));
+        }
+        if cmd == 120 {
+            let for_uuid = d
+                .get("fU")
+                .and_then(plist::Value::as_data)
+                .map(uuid_string)
+                .or_else(|| d.get("fU").and_then(plist::Value::as_string).map(str::to_owned));
+            let status = d.get("fR").and_then(plist::Value::as_signed_integer);
+            let error = d
+                .get("fRM")
+                .and_then(plist::Value::as_string)
+                .map(str::to_owned);
+            if Self::is_decryption_nack(status, error.as_deref()) {
+                if let Some(tok) = &sender_token {
+                    self.peer_cache.remove(tok);
+                    self.peer_cache_ts.remove(tok);
+                    self.ec_send_counters.remove(tok);
+                }
+            }
+            return Ok(Some(ReceivedEvent::Error {
+                for_uuid,
+                status,
+                error,
+                sender,
+                sender_token,
+            }));
+        }
+
+        if let Some(enc_payload) = d.get("P").and_then(plist::Value::as_data) {
+            let enc_mode = d
+                .get("E")
+                .and_then(plist::Value::as_string)
+                .unwrap_or("pair");
+            let (plain, verified) = self.open_incoming_payload_with_topic(
+                TOPIC_SMS_RELAY,
+                enc_mode,
+                enc_payload,
+                sender.as_deref(),
+                target_uri.as_deref(),
+                sender_token.as_deref(),
+                signer,
+            )?;
+            let raw_inner = if plain.starts_with(&[0x1f, 0x8b]) {
+                gzip_decompress(&plain)?
+            } else {
+                plain
+            };
+            let inner_val: plist::Value = plist::from_bytes(&raw_inner)
+                .map_err(|e| IMessageError::Plist(format!("SMS relay c={cmd} inner plist: {e}")))?;
+            let inner_dict = inner_val.as_dictionary().ok_or_else(|| {
+                IMessageError::Plist(format!("SMS relay c={cmd} inner plist not a dict"))
+            })?;
+            let meta = crate::sms_reg::SmsRelayEventMeta {
+                sender,
+                target_uri,
+                uuid,
+                timestamp_ns: ts_ns,
+                verified,
+            };
+            let ev = crate::sms_reg::decode_sms_relay_event(cmd, inner_dict, &meta)?;
+            return Ok(Some(ReceivedEvent::SmsRelay(ev)));
+        }
+
+        // Control/status frames (c=145/146/147/149) may arrive unencrypted on the outer dict.
+        if matches!(
+            cmd as u64,
+            crate::sms_reg::CMD_SMS_ENABLE_CONFIRM
+                | crate::sms_reg::CMD_SMS_SEND_OK
+                | crate::sms_reg::CMD_SMS_READ_RECEIPT
+                | crate::sms_reg::CMD_SMS_SEND_ERROR
+        ) {
+            let meta = crate::sms_reg::SmsRelayEventMeta {
+                sender,
+                target_uri,
+                uuid,
+                timestamp_ns: ts_ns,
+                verified: None,
+            };
+            let ev = crate::sms_reg::decode_sms_relay_event(cmd, d, &meta)?;
+            return Ok(Some(ReceivedEvent::SmsRelay(ev)));
+        }
+
+        Ok(Some(ReceivedEvent::SmsRelay(
+            crate::sms_reg::SmsRelayEvent::Unknown {
+                command: cmd,
+                raw: d.clone(),
+            },
+        )))
     }
 
     fn handle_madrid_payload(
@@ -9266,5 +9586,262 @@ mod tests {
         assert!(messenger
             .poll_messages_with_signer(Duration::from_millis(50), &HashMap::new(), None)
             .is_err());
+    }
+
+    #[test]
+    fn sms_relay_send_pair_and_incoming_dispatch_preserve_madrid_isolation() {
+        use crate::sms_reg::{
+            CMD_MMS_INCOMING, CMD_MMS_OUTGOING, CMD_SMS_ENABLE_CONFIRM, CMD_SMS_ENABLE_REQUEST,
+            CMD_SMS_INCOMING, CMD_SMS_OUTGOING, CMD_SMS_READ_RECEIPT, CMD_SMS_SEND_ERROR,
+            CMD_SMS_SEND_OK, IncomingSmsMessage, OutgoingSmsMessage, SMS_RELAY_OUTER_VERSION,
+            SmsRelayContentPart, SmsRelayEnableResponse, SmsRelayEvent,
+            encode_enable_response_payload, encode_incoming_sms_payload, encode_send_error_payload,
+            encode_send_ok_payload,
+        };
+
+        let mac_id = IdsMessageIdentity::generate().unwrap();
+        let mac_ngm = NgmIdentity::generate().unwrap();
+        let mac_tok = vec![0x01; 32];
+
+        let iphone_id = IdsMessageIdentity::generate().unwrap();
+        let iphone_ngm = NgmIdentity::generate().unwrap();
+        let iphone_tok = vec![0x11; 32];
+
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(mac_tok.clone()),
+            mac_id.clone(),
+            "mailto:me@example.com".into(),
+        );
+        messenger.set_ngm(mac_ngm.clone());
+
+        // 1. Unpaired send & enable request MUST return clear actionable error.
+        let sms = OutgoingSmsMessage::new_sms(vec!["+14155550199".into()], "hello via sms");
+        let unpaired_err = messenger
+            .send_sms_relay_message(&sms, &[])
+            .expect_err("unpaired SMS send must fail clearly");
+        assert!(unpaired_err.to_string().contains("Text Message Forwarding"));
+        assert!(messenger
+            .request_sms_relay_enable(Some("Mac"), &[])
+            .is_err());
+
+        // 2. Paired iPhone target (with NGM-EC key, using pair-ec on alloy.sms).
+        let iphone_target = DeviceTarget {
+            participant: "mailto:me@example.com".into(),
+            push_token: iphone_tok.clone(),
+            session_token: vec![0xAA; 16],
+            identity: iphone_id.public_identity(),
+            ngm: Some(NgmDevicePublic {
+                device_public: iphone_ngm.device_public_compact(),
+                prekey_public: iphone_ngm.prekey_public_compact(),
+                prekey_timestamp_bits: iphone_ngm.prekey_timestamp().to_bits(),
+                prekey_signature: [0u8; 64],
+                tetra_version: Some(15),
+            }),
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+
+        // Request pairing (c=142, v=1850, topic=com.apple.private.alloy.sms).
+        let req_guid = messenger
+            .request_sms_relay_enable(Some("My Mac"), std::slice::from_ref(&iphone_target))
+            .unwrap();
+        // Send SMS (c=143, v=1850).
+        let sms_guid = messenger
+            .send_sms_relay_message(&sms, std::slice::from_ref(&iphone_target))
+            .unwrap();
+        assert_eq!(sms_guid, sms.guid);
+        // Send MMS (c=144, v=1850) via group + attachment.
+        let mms = OutgoingSmsMessage::new_mms(
+            vec!["+14155550199".into(), "+14155550100".into()],
+            "group mms",
+            Some("Photos".into()),
+            vec![SmsRelayContentPart {
+                mime_type: "image/jpeg".into(),
+                filename: Some("a.jpg".into()),
+                data: vec![1, 2, 3],
+            }],
+        );
+        let mms_guid = messenger
+            .send_sms_relay_message(&mms, std::slice::from_ref(&iphone_target))
+            .unwrap();
+        assert_eq!(mms_guid, mms.guid);
+        // Send read receipt (c=147, v=1850).
+        messenger
+            .send_sms_read_receipt(&sms_guid, std::slice::from_ref(&iphone_target))
+            .unwrap();
+
+        let captured = messenger.courier.take_captured_messages();
+        assert_eq!(captured.len(), 4);
+        let expected_cmds = [
+            CMD_SMS_ENABLE_REQUEST,
+            CMD_SMS_OUTGOING,
+            CMD_MMS_OUTGOING,
+            CMD_SMS_READ_RECEIPT,
+        ];
+        for ((topic, raw), expected_cmd) in captured.iter().zip(expected_cmds) {
+            assert_eq!(topic, TOPIC_SMS_RELAY);
+            let root = plist::from_bytes::<plist::Value>(raw)
+                .unwrap()
+                .into_dictionary()
+                .unwrap();
+            assert_eq!(root["c"].as_unsigned_integer(), Some(expected_cmd));
+            assert_eq!(root["v"].as_unsigned_integer(), Some(SMS_RELAY_OUTER_VERSION));
+            assert_eq!(root["E"].as_string(), Some("pair-ec"));
+            let dtl = root["dtl"].as_array().unwrap();
+            assert_eq!(dtl.len(), 1);
+            let sealed = dtl[0].as_dictionary().unwrap()["P"].as_data().unwrap();
+            let opened = open_ec(&iphone_ngm, &mac_ngm.device_public_compact(), sealed).unwrap();
+            let inner = plist::from_bytes::<plist::Value>(&opened.message)
+                .unwrap()
+                .into_dictionary()
+                .unwrap();
+            if expected_cmd == CMD_SMS_ENABLE_REQUEST {
+                assert_eq!(inner["g"].as_string(), Some(req_guid.as_str()));
+                assert_eq!(inner["dn"].as_string(), Some("My Mac"));
+            } else if expected_cmd == CMD_SMS_OUTGOING {
+                assert_eq!(inner["t"].as_string(), Some("hello via sms"));
+                assert_eq!(inner["srv"].as_string(), Some("SMS"));
+            } else if expected_cmd == CMD_MMS_OUTGOING {
+                assert_eq!(inner["t"].as_string(), Some("group mms"));
+                assert_eq!(inner["srv"].as_string(), Some("MMS"));
+            } else if expected_cmd == CMD_SMS_READ_RECEIPT {
+                assert_eq!(inner["g"].as_string(), Some(sms_guid.as_str()));
+            }
+        }
+        // Madrid Tetra sessions untouched by SMS relay traffic.
+        assert!(messenger.tetra_sessions.is_empty());
+
+        // 3. Incoming alloy.sms burst: c=140 (encrypted SMS), c=141 (encrypted MMS),
+        //    c=145 (encrypted enable confirm), c=146 (direct send ok), c=149 (encrypted send fail).
+        let mut known = HashMap::new();
+        known.insert(iphone_tok.clone(), iphone_target);
+        let sms_hash = topic_sha1(TOPIC_SMS_RELAY);
+
+        let seal_from_iphone = |cmd: u64, inner: &[u8], ctr: u32| -> ApnsNotification {
+            let sealed = seal_ec(
+                &iphone_ngm,
+                &mac_ngm.device_public_compact(),
+                &mac_ngm.prekey_public_compact(),
+                inner,
+                ctr,
+            )
+            .unwrap();
+            let env = write_bplist(&BValue::Dict(vec![
+                ("E".into(), BValue::str("pair-ec")),
+                ("P".into(), BValue::data(&sealed)),
+                ("U".into(), BValue::data(&[ctr as u8; 16])),
+                ("c".into(), BValue::UInt(cmd)),
+                ("sP".into(), BValue::str("mailto:me@example.com")),
+                ("t".into(), BValue::data(&iphone_tok)),
+                ("tP".into(), BValue::str("mailto:me@example.com")),
+                ("v".into(), BValue::UInt(SMS_RELAY_OUTER_VERSION)),
+            ]));
+            ApnsNotification {
+                topic_hash: sms_hash.clone(),
+                message_id: vec![0, 0, 0, ctr as u8],
+                payload: env,
+                token: vec![],
+            }
+        };
+
+        let in_sms = IncomingSmsMessage {
+            guid: "10000000-0000-4000-8000-000000000001".into(),
+            sender: "+14155550199".into(),
+            receiver: Some("+14155550101".into()),
+            participants: vec!["+14155550199".into()],
+            text: "green reply".into(),
+            subject: None,
+            parts: vec![],
+            is_mms: false,
+            timestamp_ns: Some(100),
+            service: "SMS".into(),
+            verified: Some(true),
+        };
+        let in_mms = IncomingSmsMessage {
+            guid: "20000000-0000-4000-8000-000000000002".into(),
+            sender: "+14155550199".into(),
+            receiver: Some("+14155550101".into()),
+            participants: vec!["+14155550199".into(), "+14155550200".into()],
+            text: "mms reply".into(),
+            subject: Some("Subj".into()),
+            parts: vec![SmsRelayContentPart {
+                mime_type: "image/png".into(),
+                filename: Some("p.png".into()),
+                data: vec![9, 8, 7],
+            }],
+            is_mms: true,
+            timestamp_ns: Some(200),
+            service: "MMS".into(),
+            verified: Some(true),
+        };
+        let enable_confirm = SmsRelayEnableResponse {
+            accepted: true,
+            disabled: false,
+            request_guid: Some(req_guid.clone()),
+            pin: None,
+            reason: None,
+        };
+        let direct_ok = ApnsNotification {
+            topic_hash: sms_hash.clone(),
+            message_id: vec![0, 0, 0, 4],
+            payload: write_bplist(&BValue::Dict(vec![
+                ("c".into(), BValue::UInt(CMD_SMS_SEND_OK)),
+                ("g".into(), BValue::str(&sms_guid)),
+                ("s".into(), BValue::Int(0)),
+            ])),
+            token: vec![],
+        };
+
+        messenger
+            .pending_notifications
+            .push_back(seal_from_iphone(CMD_SMS_INCOMING, &encode_incoming_sms_payload(&in_sms), 1));
+        messenger
+            .pending_notifications
+            .push_back(seal_from_iphone(CMD_MMS_INCOMING, &encode_incoming_sms_payload(&in_mms), 2));
+        messenger.pending_notifications.push_back(seal_from_iphone(
+            CMD_SMS_ENABLE_CONFIRM,
+            &encode_enable_response_payload(&enable_confirm),
+            3,
+        ));
+        messenger.pending_notifications.push_back(direct_ok);
+        messenger.pending_notifications.push_back(seal_from_iphone(
+            CMD_SMS_SEND_ERROR,
+            &encode_send_error_payload(&mms_guid, Some(500), Some("Carrier rejected MMS")),
+            5,
+        ));
+
+        // Unused helper silence check: encode_send_ok_payload exercised too.
+        assert!(!encode_send_ok_payload(&sms_guid, 0).is_empty());
+
+        let events = messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .expect("SMS relay burst poll succeeds");
+        assert_eq!(events.len(), 5);
+        assert!(matches!(
+            &events[0],
+            ReceivedEvent::SmsRelay(SmsRelayEvent::IncomingMessage(m))
+            if m.text == "green reply" && !m.is_mms && m.verified == Some(true)
+        ));
+        assert!(matches!(
+            &events[1],
+            ReceivedEvent::SmsRelay(SmsRelayEvent::IncomingMessage(m))
+            if m.text == "mms reply" && m.is_mms && m.parts.len() == 1
+        ));
+        assert!(matches!(
+            &events[2],
+            ReceivedEvent::SmsRelay(SmsRelayEvent::EnableResponse(r))
+            if r.accepted && r.request_guid.as_deref() == Some(req_guid.as_str())
+        ));
+        assert!(matches!(
+            &events[3],
+            ReceivedEvent::SmsRelay(SmsRelayEvent::SendConfirmed { guid: Some(g), status: 0 })
+            if g == &sms_guid
+        ));
+        assert!(matches!(
+            &events[4],
+            ReceivedEvent::SmsRelay(SmsRelayEvent::SendFailed { guid: Some(g), status: Some(500), error: Some(e) })
+            if g == &mms_guid && e == "Carrier rejected MMS"
+        ));
     }
 }
