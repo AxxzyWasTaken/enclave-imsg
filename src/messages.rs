@@ -2676,7 +2676,12 @@ fn target_changed_from_prev(
 ) -> bool {
     match old_by_token.get(candidate.push_token.as_slice()) {
         None => true,
-        Some(prev) => prev.session_token != candidate.session_token || prev.tetra != candidate.tetra,
+        Some(prev) => {
+            prev.session_token != candidate.session_token
+                || prev.tetra != candidate.tetra
+                || prev.ngm != candidate.ngm
+                || prev.identity != candidate.identity
+        }
     }
 }
 
@@ -4835,15 +4840,21 @@ impl Messenger {
                     .get("fRM")
                     .and_then(plist::Value::as_string)
                     .map(str::to_owned);
-                // Evict stale Tetra session when peer reports a Tetra decryption failure
-                // (e.g. status=200 TetraAKE-0 missingRegisteredKeysHash) so the next send re-initiates.
+                // Evict stale session, peer keys, and NGM-EC counter when peer reports a
+                // decryption failure (e.g. status=200 TetraAKE-0 missingRegisteredKeysHash
+                // or ec-com.apple.messageprotection-401/802) so the next send refreshes keys
+                // and re-initiates cleanly.
                 if status == Some(200)
-                    || error
-                        .as_deref()
-                        .is_some_and(|e| e.contains("Tetra"))
+                    || error.as_deref().is_some_and(|e| {
+                        e.contains("Tetra")
+                            || e.contains("messageprotection")
+                            || e.starts_with("ec-")
+                    })
                 {
                     if let Some(tok) = &sender_token {
                         self.tetra_sessions.remove(tok);
+                        self.peer_cache.remove(tok);
+                        self.ec_send_counters.remove(tok);
                     }
                 }
                 Ok(Some(ReceivedEvent::Error {
@@ -4855,10 +4866,13 @@ impl Messenger {
                 }))
             }
             130 => {
-                // Encryption key mismatch / reset: evict stale peer target & Tetra session.
+                // Encryption key mismatch / reset: evict stale peer target, Tetra session,
+                // and NGM-EC counter/replay state.
                 if let Some(tok) = &sender_token {
                     self.peer_cache.remove(tok);
                     self.tetra_sessions.remove(tok);
+                    self.ec_send_counters.remove(tok);
+                    self.ec_recv_windows.remove(tok);
                 }
                 Ok(Some(ReceivedEvent::KeyMismatch {
                     sender,
@@ -5133,29 +5147,49 @@ impl Messenger {
         Err(primary_err)
     }
 
-    fn resolve_peer(
+    fn resolve_peer_with_source(
         &mut self,
         sender_uri: Option<&str>,
         sender_token: Option<&[u8]>,
         signer: Option<&IdSigningKey<'_>>,
-    ) -> Option<DeviceTarget> {
+    ) -> (Option<DeviceTarget>, bool) {
         if let Some(tok) = sender_token {
             if let Some(cached) = self.peer_cache.get(tok) {
-                return Some(cached.clone());
+                return (Some(cached.clone()), true);
             }
         }
         if let (Some(uri), Some(sig)) = (sender_uri, signer) {
             if let Ok(targets) = self.query_devices(&[uri.to_owned()], sig) {
                 if let Some(tok) = sender_token {
                     if let Some(found) = targets.into_iter().find(|t| t.push_token == tok) {
-                        return Some(found);
+                        return (Some(found), false);
                     }
                 } else {
-                    return targets.into_iter().next();
+                    return (targets.into_iter().next(), false);
                 }
             }
         }
-        None
+        (None, false)
+    }
+
+    fn refresh_stale_peer(
+        &mut self,
+        sender_uri: Option<&str>,
+        sender_token: Option<&[u8]>,
+        signer: Option<&IdSigningKey<'_>>,
+    ) -> Option<DeviceTarget> {
+        let (Some(uri), Some(sig)) = (sender_uri, signer) else {
+            return None;
+        };
+        if let Some(tok) = sender_token {
+            self.peer_cache.remove(tok);
+        }
+        let targets = self.query_devices(&[uri.to_owned()], sig).ok()?;
+        if let Some(tok) = sender_token {
+            targets.into_iter().find(|t| t.push_token == tok)
+        } else {
+            targets.into_iter().next()
+        }
     }
 
     fn open_incoming_payload(
@@ -5189,7 +5223,8 @@ impl Messenger {
         sender_token: Option<&[u8]>,
         signer: Option<&IdSigningKey<'_>>,
     ) -> Result<(Vec<u8>, Option<bool>)> {
-        let peer = self.resolve_peer(sender_uri, sender_token, signer);
+        let (peer, peer_from_cache) =
+            self.resolve_peer_with_source(sender_uri, sender_token, signer);
         match enc_mode {
             "pair-tetra" | "tetra" => {
                 let ngm = self.ngm.clone().ok_or_else(|| {
@@ -5307,7 +5342,7 @@ impl Messenger {
                 Ok((pt, Some(true)))
             }
             "pair-ec" => {
-                let ngm = self.ngm.as_ref().ok_or_else(|| {
+                let ngm = self.ngm.clone().ok_or_else(|| {
                     IMessageError::Crypto("received pair-ec message without local NgmIdentity".into())
                 })?;
                 // If an outer message actually carries a field-4 Tetra payload, handle it safely.
@@ -5334,18 +5369,59 @@ impl Messenger {
                     .ok_or_else(|| {
                         IMessageError::Crypto("peer device missing NGM public key".into())
                     })?;
-                let inner = open_ec(ngm, &sender_pub, enc_payload)?;
-                self.ec_recv_windows
-                    .entry(peer_dev.push_token)
-                    .or_default()
-                    .check_and_accept(inner.counter)?;
+                let inner = match open_ec(&ngm, &sender_pub, enc_payload) {
+                    Ok(inner) => inner,
+                    Err(first_err) if peer_from_cache => {
+                        if let Some(refreshed) =
+                            self.refresh_stale_peer(sender_uri, sender_token, signer)
+                        {
+                            if let Some(new_pub) = refreshed.ngm.as_ref().map(|n| n.device_public) {
+                                if new_pub != sender_pub {
+                                    open_ec(&ngm, &new_pub, enc_payload)?
+                                } else {
+                                    return Err(first_err);
+                                }
+                            } else {
+                                return Err(first_err);
+                            }
+                        } else {
+                            return Err(first_err);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                };
+                // Apple peers frequently omit optional `counter` (field 2) or leave it 0 on
+                // classical `pair-ec` envelopes; only enforce replay tracking when a positive
+                // counter was explicitly carried on the wire.
+                if inner.has_counter && inner.counter > 0 {
+                    self.ec_recv_windows
+                        .entry(peer_dev.push_token)
+                        .or_default()
+                        .check_and_accept(inner.counter)?;
+                }
                 Ok((inner.message, Some(true)))
             }
             "pair" => {
                 let peer_dev = peer.ok_or_else(|| {
                     IMessageError::Crypto("cannot verify Legacy Pair message: unknown peer".into())
                 })?;
-                let pt = pair_decrypt(&self.identity, &peer_dev.identity, enc_payload)?;
+                let pt = match pair_decrypt(&self.identity, &peer_dev.identity, enc_payload) {
+                    Ok(pt) => pt,
+                    Err(first_err) if peer_from_cache => {
+                        if let Some(refreshed) =
+                            self.refresh_stale_peer(sender_uri, sender_token, signer)
+                        {
+                            if refreshed.identity != peer_dev.identity {
+                                pair_decrypt(&self.identity, &refreshed.identity, enc_payload)?
+                            } else {
+                                return Err(first_err);
+                            }
+                        } else {
+                            return Err(first_err);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                };
                 Ok((pt, Some(true)))
             }
             other => Err(IMessageError::Protocol(format!(
@@ -8213,5 +8289,235 @@ mod tests {
         let dbg = format!("{err:?}");
         assert!(!dbg.contains("secret@example.com"));
         assert!(!dbg.contains("222"));
+    }
+
+    #[test]
+    fn mixed_pq3_and_ngm_ec_group_chat_roundtrip_and_c120_recovery() {
+        let local_id = IdsMessageIdentity::generate().unwrap();
+        let local_ngm = NgmIdentity::generate().unwrap();
+        let local_tok = vec![0x01; 32];
+
+        let mk_ngm_pub = |ngm: &NgmIdentity, tetra_version: Option<u32>| NgmDevicePublic {
+            device_public: ngm.device_public_compact(),
+            prekey_public: ngm.prekey_public_compact(),
+            prekey_timestamp_bits: ngm.prekey_timestamp().to_bits(),
+            prekey_signature: [0u8; 64],
+            tetra_version,
+        };
+
+        // Peer 1: PQ3/Tetra device
+        let pq3_id = IdsMessageIdentity::generate().unwrap();
+        let pq3_ngm = NgmIdentity::generate().unwrap();
+        let pq3_tok = vec![0x11; 32];
+        let pq3_pub = pq3_ngm.device_public_compact();
+        let pq3_bundle = crate::tetra::bundle_for(&pq3_ngm, &pq3_pub).unwrap();
+        let pq3_target = DeviceTarget {
+            participant: "mailto:pq3peer@example.com".into(),
+            push_token: pq3_tok.clone(),
+            session_token: vec![0xA1; 16],
+            identity: pq3_id.public_identity(),
+            ngm: Some(mk_ngm_pub(&pq3_ngm, Some(15))),
+            tetra: Some(pq3_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+
+        // Peer 2: Classical NGM-EC only device (no Tetra bundle)
+        let ec_id = IdsMessageIdentity::generate().unwrap();
+        let ec_ngm = NgmIdentity::generate().unwrap();
+        let ec_tok = vec![0x22; 32];
+        let ec_target = DeviceTarget {
+            participant: "mailto:ecpeer@example.com".into(),
+            push_token: ec_tok.clone(),
+            session_token: vec![0xB2; 16],
+            identity: ec_id.public_identity(),
+            ngm: Some(mk_ngm_pub(&ec_ngm, None)),
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+
+        // Peer 3: Legacy Pair only device
+        let pair_id = IdsMessageIdentity::generate().unwrap();
+        let pair_tok = vec![0x33; 32];
+        let pair_target = DeviceTarget {
+            participant: "mailto:pairpeer@example.com".into(),
+            push_token: pair_tok.clone(),
+            session_token: vec![0xC3; 16],
+            identity: pair_id.public_identity(),
+            ngm: None,
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(local_tok.clone()),
+            local_id.clone(),
+            "mailto:local@example.com".into(),
+        );
+        messenger.set_ngm(local_ngm.clone());
+
+        let msg = IMMessage::new_text(
+            "mixed group hello",
+            vec![
+                "mailto:local@example.com".into(),
+                "mailto:pq3peer@example.com".into(),
+                "mailto:ecpeer@example.com".into(),
+                "mailto:pairpeer@example.com".into(),
+            ],
+            "mailto:local@example.com".into(),
+        );
+        let all_targets = vec![pq3_target.clone(), ec_target.clone(), pair_target.clone()];
+        let (guid, env_count) = messenger
+            .send_message_to_devices_counted(&msg, &all_targets)
+            .unwrap();
+        assert_eq!(env_count, 3, "must send separate pair-tetra, pair-ec, and pair envelopes");
+
+        let sent = messenger.courier.take_captured_messages();
+        assert_eq!(sent.len(), 3);
+
+        let decode_inner = |raw_inner: &[u8]| -> IMMessage {
+            let plain = if raw_inner.starts_with(&[0x1f, 0x8b]) {
+                gzip_decompress(raw_inner).unwrap()
+            } else {
+                raw_inner.to_vec()
+            };
+            let dict = plist::from_bytes::<plist::Value>(&plain)
+                .unwrap()
+                .into_dictionary()
+                .unwrap();
+            IMMessage::from_inner_dict(&dict, &guid, "mailto:local@example.com").unwrap()
+        };
+
+        // Extract and independently verify the pair-ec envelope as the classical Apple peer.
+        let mut saw_tetra = false;
+        let mut saw_ec = false;
+        let mut saw_pair = false;
+        for (topic, raw) in &sent {
+            assert_eq!(topic, TOPIC_MADRID);
+            let root = plist::from_bytes::<plist::Value>(raw)
+                .unwrap()
+                .into_dictionary()
+                .unwrap();
+            let mode = root.get("E").and_then(plist::Value::as_string);
+            let dtl = root["dtl"].as_array().unwrap();
+            assert_eq!(dtl.len(), 1);
+            let entry = dtl[0].as_dictionary().unwrap();
+            let p_bytes = entry["P"].as_data().unwrap();
+            match mode {
+                Some("pair-tetra") => {
+                    saw_tetra = true;
+                    assert_eq!(entry["t"].as_data().unwrap(), pq3_tok.as_slice());
+                }
+                Some("pair-ec") => {
+                    saw_ec = true;
+                    assert_eq!(entry["t"].as_data().unwrap(), ec_tok.as_slice());
+                    let opened =
+                        open_ec(&ec_ngm, &local_ngm.device_public_compact(), p_bytes).unwrap();
+                    assert_eq!(opened.counter, 1);
+                    let decoded = decode_inner(&opened.message);
+                    assert_eq!(decoded.text, "mixed group hello");
+                }
+                None => {
+                    saw_pair = true;
+                    assert_eq!(entry["t"].as_data().unwrap(), pair_tok.as_slice());
+                    let pt = pair_decrypt(&pair_id, &local_id.public_identity(), p_bytes).unwrap();
+                    let decoded = decode_inner(&pt);
+                    assert_eq!(decoded.text, "mixed group hello");
+                }
+                other => panic!("unexpected E mode: {other:?}"),
+            }
+        }
+        assert!(saw_tetra && saw_ec && saw_pair);
+
+        // Incoming pair-ec messages from the classical Apple peer with OMITTED counter (0)
+        // must both decrypt cleanly without false replay rejection on message #2.
+        let mut known = HashMap::new();
+        known.insert(ec_tok.clone(), ec_target.clone());
+        known.insert(pq3_tok.clone(), pq3_target.clone());
+        for (idx, text) in ["first ec reply", "second ec reply"].iter().enumerate() {
+            let reply_msg = IMMessage::new_text(
+                *text,
+                vec!["mailto:ecpeer@example.com".into(), "mailto:local@example.com".into()],
+                "mailto:ecpeer@example.com".into(),
+            );
+            let inner = reply_msg.to_inner_payload().unwrap();
+            // Seal with counter=0 so field 2 is omitted, matching real iOS/macOS pair-ec peers.
+            let sealed = seal_ec(
+                &ec_ngm,
+                &local_ngm.device_public_compact(),
+                &local_ngm.prekey_public_compact(),
+                &inner,
+                0,
+            )
+            .unwrap();
+            let u_bytes = parse_uuid_bytes(&reply_msg.id).unwrap();
+            let env = write_bplist(&BValue::Dict(vec![
+                ("c".into(), BValue::UInt(100)),
+                ("E".into(), BValue::str("pair-ec")),
+                ("P".into(), BValue::data(&sealed)),
+                ("U".into(), BValue::data(&u_bytes)),
+                ("sP".into(), BValue::str("mailto:ecpeer@example.com")),
+                ("tP".into(), BValue::str("mailto:local@example.com")),
+                ("t".into(), BValue::data(&ec_tok)),
+                ("v".into(), BValue::UInt(8)),
+            ]));
+            messenger.pending_notifications.push_back(ApnsNotification {
+                topic_hash: topic_sha1(TOPIC_MADRID),
+                message_id: vec![0x50 + idx as u8; 4],
+                payload: env,
+                token: vec![],
+            });
+        }
+        let events = messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], ReceivedEvent::Message { msg, verified: Some(true), .. } if msg.text == "first ec reply"));
+        assert!(matches!(&events[1], ReceivedEvent::Message { msg, verified: Some(true), .. } if msg.text == "second ec reply"));
+
+        // Incoming c=120 ec-com.apple.messageprotection-401 from ec_tok must evict
+        // ec_tok's peer_cache and ec_send_counters without disturbing pq3_tok's session.
+        assert!(messenger.ec_send_counters.contains_key(&ec_tok));
+        assert!(messenger.tetra_sessions.contains_key(&pq3_tok));
+        let err_env = write_bplist(&BValue::Dict(vec![
+            ("c".into(), BValue::UInt(120)),
+            ("fR".into(), BValue::Int(200)),
+            ("fRM".into(), BValue::str("ec-com.apple.messageprotection-401")),
+            ("fU".into(), BValue::data(&parse_uuid_bytes(&guid).unwrap())),
+            ("sP".into(), BValue::str("mailto:ecpeer@example.com")),
+            ("t".into(), BValue::data(&ec_tok)),
+        ]));
+        messenger.pending_notifications.push_back(ApnsNotification {
+            topic_hash: topic_sha1(TOPIC_MADRID),
+            message_id: vec![0x60; 4],
+            payload: err_env,
+            token: vec![],
+        });
+        let err_evs = messenger
+            .poll_messages_with_signer(Duration::ZERO, &HashMap::new(), None)
+            .unwrap();
+        assert!(matches!(
+            &err_evs[0],
+            ReceivedEvent::Error { status: Some(200), error: Some(e), .. }
+            if e == "ec-com.apple.messageprotection-401"
+        ));
+        assert!(!messenger.peer_cache.contains_key(&ec_tok), "c=120 401 must evict stale peer_cache");
+        assert!(!messenger.ec_send_counters.contains_key(&ec_tok), "c=120 401 must reset ec_send_counters");
+        assert!(messenger.tetra_sessions.contains_key(&pq3_tok), "pq3 peer session must stay intact");
+
+        // 5032 prekey rotation on pair-ec peer must be detected by target_changed_from_prev.
+        let ec_ngm_rotated = NgmIdentity::generate().unwrap();
+        let mut ec_target_rotated = ec_target.clone();
+        ec_target_rotated.ngm = Some(mk_ngm_pub(&ec_ngm_rotated, None));
+        let mut old_map = HashMap::new();
+        old_map.insert(pq3_target.push_token.as_slice(), &pq3_target);
+        old_map.insert(ec_target.push_token.as_slice(), &ec_target);
+        assert!(!target_changed_from_prev(&old_map, &pq3_target));
+        assert!(
+            target_changed_from_prev(&old_map, &ec_target_rotated),
+            "NGM-EC prekey rotation must trigger 5032 target refresh"
+        );
     }
 }
