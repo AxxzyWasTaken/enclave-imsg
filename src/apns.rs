@@ -37,6 +37,7 @@ use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
@@ -66,11 +67,74 @@ pub const COURIER_PORT_FALLBACK: u16 = 443;
 /// Total TCP connect budget across resolved courier socket addresses.
 const COURIER_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Faster TCP connect cap for primary port `5223` when fallback port `443` is available,
+/// so networks blackholing `5223` switch to `443` promptly.
+const COURIER_PRIMARY_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// Per-address TCP connect cap when DNS returns multiple addresses (e.g. IPv4 + IPv6).
 const COURIER_TCP_PER_ADDR_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bounded timeout for the courier TLS handshake before restoring [`COURIER_IO_TIMEOUT`].
 const COURIER_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Faster TLS handshake cap for primary port `5223` when fallback port `443` is available,
+/// so VPN/firewall DPI blackholes on `5223` fall back to `443` in ~4s instead of stalling.
+const COURIER_PRIMARY_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Process-wide sticky APNs courier port preference (only consulted when callers use the
+/// default `COURIER_PORT_PRIMARY`, never when an explicit custom/ephemeral port is configured).
+static PREFERRED_COURIER_PORT: AtomicU16 = AtomicU16::new(COURIER_PORT_PRIMARY);
+
+fn preferred_courier_port() -> u16 {
+    match PREFERRED_COURIER_PORT.load(Ordering::Relaxed) {
+        COURIER_PORT_FALLBACK => COURIER_PORT_FALLBACK,
+        _ => COURIER_PORT_PRIMARY,
+    }
+}
+
+fn remember_courier_port(port: u16) {
+    if port == COURIER_PORT_PRIMARY || port == COURIER_PORT_FALLBACK {
+        PREFERRED_COURIER_PORT.store(port, Ordering::Relaxed);
+    }
+}
+
+/// Ordered courier ports to attempt for a single shard.
+/// Explicit non-default ports (e.g. loopback tests or custom overrides) never fall back to `443`.
+fn courier_ports_for_attempt(configured_port: u16, preferred_port: u16) -> ([u16; 2], usize) {
+    if configured_port != COURIER_PORT_PRIMARY {
+        return ([configured_port, 0], 1);
+    }
+    if preferred_port == COURIER_PORT_FALLBACK {
+        ([COURIER_PORT_FALLBACK, COURIER_PORT_PRIMARY], 2)
+    } else {
+        ([COURIER_PORT_PRIMARY, COURIER_PORT_FALLBACK], 2)
+    }
+}
+
+fn format_timeout_budget(timeout: Duration) -> String {
+    if timeout >= Duration::from_secs(1) && timeout.subsec_millis() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+/// Return `true` when a courier connect error should trigger port fallback (`5223 <-> 443`)
+/// and/or shard rotation. Includes TCP/TLS network/I/O failures as well as proxy/captive-portal
+/// ALPN or non-`ConnectAck` framing errors, while NOT retrying explicit Apple auth/cert rejections
+/// (`ConnectAck rejected with status ...`) or local TLS config errors.
+fn is_retryable_connect_err(err: &IMessageError) -> bool {
+    match err {
+        IMessageError::Network(_) | IMessageError::Io(_) => true,
+        IMessageError::Apns(msg) => {
+            !msg.contains("ConnectAck rejected")
+                && !msg.contains("without a push token")
+                && !msg.contains("courier SNI:")
+                && !msg.contains("courier TLS init:")
+        }
+        _ => false,
+    }
+}
 
 /// Steady-state courier socket read/write timeout after TLS handshake completes.
 const COURIER_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -3324,25 +3388,51 @@ impl Courier {
             start_idx,
             COURIER_ROTATION_ATTEMPTS,
         );
+        let (ports, port_count) =
+            courier_ports_for_attempt(COURIER_PORT_PRIMARY, preferred_courier_port());
         let mut last_err = None;
         for (i, host) in hosts.iter().enumerate() {
-            match Self::connect_to_with_push_key(
-                host,
-                COURIER_PORT_PRIMARY,
-                cert_der,
-                key,
-                prev_token,
-            ) {
-                Ok(courier) => return Ok(courier),
-                Err(err @ (IMessageError::Network(_) | IMessageError::Io(_))) => {
-                    if i + 1 < hosts.len() {
-                        log::warn!(
-                            "APNs courier connect to {host} failed ({err}); rotating shard"
-                        );
+            for (p_idx, &port) in ports[..port_count].iter().enumerate() {
+                let has_port_fallback = p_idx + 1 < port_count;
+                let (tcp_timeout, tls_timeout) = if has_port_fallback {
+                    (
+                        COURIER_PRIMARY_TCP_CONNECT_TIMEOUT,
+                        COURIER_PRIMARY_TLS_HANDSHAKE_TIMEOUT,
+                    )
+                } else {
+                    (COURIER_TCP_CONNECT_TIMEOUT, COURIER_TLS_HANDSHAKE_TIMEOUT)
+                };
+                match Self::connect_to_with_push_key_and_timeouts(
+                    host,
+                    port,
+                    cert_der,
+                    key,
+                    prev_token,
+                    tcp_timeout,
+                    tls_timeout,
+                ) {
+                    Ok(courier) => {
+                        remember_courier_port(port);
+                        if p_idx > 0 {
+                            log::info!("APNs courier connected via fallback port {host}:{port}");
+                        }
+                        return Ok(courier);
                     }
-                    last_err = Some(err);
+                    Err(err) if is_retryable_connect_err(&err) => {
+                        if has_port_fallback {
+                            log::warn!(
+                                "APNs courier connect to {host}:{port} failed ({err}); trying port {}",
+                                ports[p_idx + 1]
+                            );
+                        } else if i + 1 < hosts.len() {
+                            log::warn!(
+                                "APNs courier connect to {host}:{port} failed ({err}); rotating shard"
+                            );
+                        }
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             }
         }
         Err(last_err.unwrap_or_else(|| {
@@ -3369,10 +3459,40 @@ impl Courier {
         key: &PushKey,
         prev_token: Option<&[u8]>,
     ) -> Result<Self> {
-        let inband_ecdsa = matches!(key, PushKey::AuroraSepBaa { .. });
-        Self::connect_once(host, port, cert_der, key, prev_token, inband_ecdsa)
+        Self::connect_to_with_push_key_and_timeouts(
+            host,
+            port,
+            cert_der,
+            key,
+            prev_token,
+            COURIER_TCP_CONNECT_TIMEOUT,
+            COURIER_TLS_HANDSHAKE_TIMEOUT,
+        )
     }
 
+    fn connect_to_with_push_key_and_timeouts(
+        host: &str,
+        port: u16,
+        cert_der: &[u8],
+        key: &PushKey,
+        prev_token: Option<&[u8]>,
+        tcp_connect_timeout: Duration,
+        tls_handshake_timeout: Duration,
+    ) -> Result<Self> {
+        let inband_ecdsa = matches!(key, PushKey::AuroraSepBaa { .. });
+        Self::connect_once(
+            host,
+            port,
+            cert_der,
+            key,
+            prev_token,
+            inband_ecdsa,
+            tcp_connect_timeout,
+            tls_handshake_timeout,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn connect_once(
         host: &str,
         port: u16,
@@ -3380,6 +3500,8 @@ impl Courier {
         key: &PushKey,
         prev_token: Option<&[u8]>,
         inband_ecdsa: bool,
+        tcp_connect_timeout: Duration,
+        tls_handshake_timeout: Duration,
     ) -> Result<Self> {
         let tls_cfg = build_apns_tls_config(cert_der, key);
         let sni = rustls::pki_types::ServerName::try_from(DEFAULT_COURIER_HOSTNAME.to_owned())
@@ -3387,16 +3509,16 @@ impl Courier {
         let conn = rustls::ClientConnection::new(tls_cfg, sni)
             .map_err(|e| IMessageError::Apns(format!("courier TLS init: {e}")))?;
 
-        let tcp = connect_tcp_with_timeout(host, port, COURIER_TCP_CONNECT_TIMEOUT)?;
+        let tcp = connect_tcp_with_timeout(host, port, tcp_connect_timeout)?;
         let _ = tcp.set_nodelay(true);
         configure_tcp_keepalive(&tcp);
-        let _ = tcp.set_read_timeout(Some(COURIER_TLS_HANDSHAKE_TIMEOUT));
-        let _ = tcp.set_write_timeout(Some(COURIER_TLS_HANDSHAKE_TIMEOUT));
+        let _ = tcp.set_read_timeout(Some(tls_handshake_timeout));
+        let _ = tcp.set_write_timeout(Some(tls_handshake_timeout));
 
         let mut stream = rustls::StreamOwned::new(conn, tcp);
         // Complete TLS handshake explicitly within a bounded deadline so a stalled
         // socket fails fast instead of hanging 30s, then restore steady-state timeouts.
-        complete_tls_handshake(&mut stream, COURIER_TLS_HANDSHAKE_TIMEOUT)?;
+        complete_tls_handshake(&mut stream, tls_handshake_timeout)?;
         let _ = stream.sock.set_read_timeout(Some(COURIER_IO_TIMEOUT));
         let _ = stream.sock.set_write_timeout(Some(COURIER_IO_TIMEOUT));
         let (alpn, _send_lim, recv_lim) = parse_negotiated_alpn(stream.conn.alpn_protocol())?;
@@ -4103,7 +4225,16 @@ fn connect_tcp_with_timeout(host: &str, port: u16, total_timeout: Duration) -> R
         let _ = tx.send(res);
     });
     let rem_dns = deadline.saturating_duration_since(Instant::now());
-    let resolved = match rx.recv_timeout(rem_dns) {
+    let dns_budget = if total_timeout >= Duration::from_secs(2) {
+        rem_dns.min(
+            total_timeout
+                .saturating_sub(Duration::from_secs(2))
+                .max(total_timeout / 2),
+        )
+    } else {
+        rem_dns
+    };
+    let resolved = match rx.recv_timeout(dns_budget) {
         Ok(Ok(addrs)) => addrs,
         Ok(Err(e)) => {
             return Err(IMessageError::Network(format!(
@@ -4112,8 +4243,8 @@ fn connect_tcp_with_timeout(host: &str, port: u16, total_timeout: Duration) -> R
         }
         Err(_) => {
             return Err(IMessageError::Network(format!(
-                "courier resolve {host}:{port}: timed out after {}s",
-                total_timeout.as_secs()
+                "courier resolve {host}:{port}: timed out after {}",
+                format_timeout_budget(dns_budget)
             )));
         }
     };
@@ -4123,16 +4254,18 @@ fn connect_tcp_with_timeout(host: &str, port: u16, total_timeout: Duration) -> R
         )));
     }
     let ordered = order_socket_addrs(resolved);
-    let multi = ordered.len() > 1;
+    let addr_count = ordered.len();
+    let per_addr_cap = COURIER_TCP_PER_ADDR_TIMEOUT
+        .min((total_timeout / 2).max(Duration::from_millis(500)));
     let mut last_err: Option<std::io::Error> = None;
 
-    for addr in ordered {
+    for (idx, addr) in ordered.into_iter().enumerate() {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             break;
         }
-        let slice = if multi {
-            rem.min(COURIER_TCP_PER_ADDR_TIMEOUT)
+        let slice = if idx + 1 < addr_count {
+            rem.min(per_addr_cap)
         } else {
             rem
         }
@@ -4147,7 +4280,7 @@ fn connect_tcp_with_timeout(host: &str, port: u16, total_timeout: Duration) -> R
 
     let detail = last_err
         .map(|e| e.to_string())
-        .unwrap_or_else(|| format!("timed out after {}s", total_timeout.as_secs()));
+        .unwrap_or_else(|| format!("timed out after {}", format_timeout_budget(total_timeout)));
     Err(IMessageError::Network(format!(
         "courier connect {host}:{port}: {detail}"
     )))
@@ -4166,8 +4299,8 @@ fn complete_tls_handshake(
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             return Err(IMessageError::Network(format!(
-                "courier TLS handshake timed out after {}s",
-                timeout.as_secs()
+                "courier TLS handshake timed out after {}",
+                format_timeout_budget(timeout)
             )));
         }
         // Never pass a sub-millisecond Duration to setsockopt(SO_RCVTIMEO/SO_SNDTIMEO),
@@ -4189,7 +4322,8 @@ fn complete_tls_handshake(
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         return Err(IMessageError::Network(format!(
-                            "courier TLS handshake: {e}"
+                            "courier TLS handshake timed out after {}",
+                            format_timeout_budget(timeout)
                         )));
                     }
                     std::thread::sleep(left.min(Duration::from_millis(10)));
@@ -4220,7 +4354,8 @@ fn complete_tls_handshake(
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         return Err(IMessageError::Network(format!(
-                            "courier TLS handshake: {e}"
+                            "courier TLS handshake timed out after {}",
+                            format_timeout_budget(timeout)
                         )));
                     }
                     std::thread::sleep(left.min(Duration::from_millis(10)));
@@ -4389,34 +4524,59 @@ impl CourierLifecycle {
         };
 
         let prev = self.token.clone();
+        let (ports, port_count) = courier_ports_for_attempt(self.port, preferred_courier_port());
         let mut courier_opt = None;
         let mut last_err = None;
         let mut idx = start_idx;
-        for attempt in 0..attempts {
+        'shard_loop: for attempt in 0..attempts {
             self.last_host_idx = Some(idx);
             let host = format!("{}-{}", idx + 1, self.hostname);
-            match Courier::connect_to_with_push_key(
-                &host,
-                self.port,
-                &self.cert_der,
-                &self.key,
-                prev.as_deref(),
-            ) {
-                Ok(c) => {
-                    courier_opt = Some(c);
-                    break;
-                }
-                Err(err @ (IMessageError::Network(_) | IMessageError::Io(_))) => {
-                    if attempt + 1 < attempts {
-                        log::warn!(
-                            "APNs courier connect to {host} failed ({err}); rotating to next shard"
-                        );
+            for (p_idx, &port) in ports[..port_count].iter().enumerate() {
+                let has_port_fallback = p_idx + 1 < port_count;
+                let (tcp_timeout, tls_timeout) = if has_port_fallback {
+                    (
+                        COURIER_PRIMARY_TCP_CONNECT_TIMEOUT,
+                        COURIER_PRIMARY_TLS_HANDSHAKE_TIMEOUT,
+                    )
+                } else {
+                    (COURIER_TCP_CONNECT_TIMEOUT, COURIER_TLS_HANDSHAKE_TIMEOUT)
+                };
+                match Courier::connect_to_with_push_key_and_timeouts(
+                    &host,
+                    port,
+                    &self.cert_der,
+                    &self.key,
+                    prev.as_deref(),
+                    tcp_timeout,
+                    tls_timeout,
+                ) {
+                    Ok(c) => {
+                        if self.port == COURIER_PORT_PRIMARY {
+                            remember_courier_port(port);
+                        }
+                        if p_idx > 0 {
+                            log::info!("APNs courier connected via fallback port {host}:{port}");
+                        }
+                        courier_opt = Some(c);
+                        break 'shard_loop;
                     }
-                    last_err = Some(err);
-                    idx = next_courier_host_index(idx, count);
+                    Err(err) if is_retryable_connect_err(&err) => {
+                        if has_port_fallback {
+                            log::warn!(
+                                "APNs courier connect to {host}:{port} failed ({err}); trying port {}",
+                                ports[p_idx + 1]
+                            );
+                        } else if attempt + 1 < attempts {
+                            log::warn!(
+                                "APNs courier connect to {host}:{port} failed ({err}); rotating to next shard"
+                            );
+                        }
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             }
+            idx = next_courier_host_index(idx, count);
         }
         let mut courier = match courier_opt {
             Some(c) => c,
@@ -5152,9 +5312,56 @@ mod tests {
             "handshake timeout elapsed {elapsed:?} outside expected bounded window"
         );
         assert!(
-            matches!(err, IMessageError::Network(_)),
-            "expected Network error on TLS timeout, got {err:?}"
+            matches!(err, IMessageError::Network(ref m) if m.contains("timed out")),
+            "expected clean timeout Network error on TLS stall, got {err:?}"
         );
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("os error 11") && !msg.contains("Resource temporarily unavailable"),
+            "TLS handshake timeout must not leak raw EAGAIN/os error 11: {msg}"
+        );
+    }
+
+    #[test]
+    fn courier_ports_for_attempt_prefers_sticky_port_and_preserves_custom_ports() {
+        let (ports_default, count_default) =
+            courier_ports_for_attempt(COURIER_PORT_PRIMARY, COURIER_PORT_PRIMARY);
+        assert_eq!(&ports_default[..count_default], &[COURIER_PORT_PRIMARY, COURIER_PORT_FALLBACK]);
+
+        let (ports_sticky_443, count_443) =
+            courier_ports_for_attempt(COURIER_PORT_PRIMARY, COURIER_PORT_FALLBACK);
+        assert_eq!(
+            &ports_sticky_443[..count_443],
+            &[COURIER_PORT_FALLBACK, COURIER_PORT_PRIMARY]
+        );
+
+        // Explicit custom / ephemeral test ports never fall back to 443.
+        let (ports_custom, count_custom) =
+            courier_ports_for_attempt(18443, COURIER_PORT_FALLBACK);
+        assert_eq!(&ports_custom[..count_custom], &[18443]);
+
+        // Explicit port 443 stays pinned to 443 only.
+        let (ports_only_443, count_only_443) =
+            courier_ports_for_attempt(COURIER_PORT_FALLBACK, COURIER_PORT_PRIMARY);
+        assert_eq!(&ports_only_443[..count_only_443], &[COURIER_PORT_FALLBACK]);
+
+        assert_eq!(format_timeout_budget(Duration::from_secs(4)), "4s");
+        assert_eq!(format_timeout_budget(Duration::from_millis(200)), "200ms");
+
+        // ALPN/framing proxy errors on :443 must retry (:5223 fallback), whereas explicit
+        // ConnectAck auth rejection must NOT retry.
+        assert!(is_retryable_connect_err(&IMessageError::Apns(
+            "unexpected courier ALPN 'h2'".into()
+        )));
+        assert!(is_retryable_connect_err(&IMessageError::Apns(
+            "expected 0x08 ConnectAck after Connect, got 0x48".into()
+        )));
+        assert!(!is_retryable_connect_err(&IMessageError::Apns(
+            "APNs ConnectAck rejected with status 2".into()
+        )));
+        assert!(!is_retryable_connect_err(&IMessageError::Apns(
+            "courier TLS init: bad cert".into()
+        )));
     }
 
     #[test]

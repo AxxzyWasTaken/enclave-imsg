@@ -6093,10 +6093,12 @@ impl Messenger {
                         if let (Some(for_uuid), Some(uri)) =
                             (uuid.as_deref(), peer_uri.as_deref())
                         {
-                            let wire_reason = if reason.contains("missingRegisteredKeysHash") {
-                                "TetraAKE-0 missingRegisteredKeysHash"
+                            let wire_reason = if reason.contains("missingRegisteredKeysHash")
+                                && reason.contains("had_session=false")
+                            {
+                                "MessageProtection.TetraAKE-0"
                             } else {
-                                "TetraRatchetingErrors nonInitiationKemEncap"
+                                "MessageProtection.TetraRatchetingErrors-0"
                             };
                             match self.send_tetra_decryption_error_from(
                                 target_uri.as_deref(),
@@ -6394,17 +6396,22 @@ impl Messenger {
                 let ngm = self.ngm.clone().ok_or_else(|| {
                     IMessageError::Crypto("received tetra message without local NgmIdentity".into())
                 })?;
-                let peer_dev = peer.ok_or_else(|| {
+                let mut peer_dev = peer.ok_or_else(|| {
                     IMessageError::Crypto("cannot verify tetra message: unknown peer device".into())
                 })?;
-                let peer_id_pub = peer_dev
-                    .tetra
-                    .as_ref()
-                    .map(|t| t.id_pub.clone())
-                    .or_else(|| peer_dev.ngm.as_ref().map(|n| n.device_public.to_vec()))
-                    .ok_or_else(|| {
-                        IMessageError::Crypto("peer device missing NGM signing public key".into())
-                    })?;
+                let extract_peer_id_pub = |dev: &DeviceTarget| -> Result<Vec<u8>> {
+                    dev.tetra
+                        .as_ref()
+                        .map(|t| t.id_pub.clone())
+                        .or_else(|| dev.ngm.as_ref().map(|n| n.device_public.to_vec()))
+                        .ok_or_else(|| {
+                            IMessageError::Crypto(
+                                "peer device missing NGM signing public key".into(),
+                            )
+                        })
+                };
+                let mut peer_id_pub = extract_peer_id_pub(&peer_dev)?;
+                let mut refreshed_peer = false;
 
                 let outgoing = TetraOutgoing::decode(enc_payload)?;
                 let wire = outgoing.wire();
@@ -6412,6 +6419,20 @@ impl Messenger {
                 let tok_key = peer_dev.push_token.clone();
 
                 let had_session = self.tetra_sessions.contains_key(&tok_key);
+                let pick_tetra_open_err =
+                    |aad_err: IMessageError, legacy_err: IMessageError| -> IMessageError {
+                        if matches!(legacy_err, IMessageError::TetraKeyConsumed) {
+                            return IMessageError::TetraKeyConsumed;
+                        }
+                        if aad_err.to_string().contains("signature rejected")
+                            && !legacy_err.to_string().contains("signature rejected")
+                        {
+                            legacy_err
+                        } else {
+                            aad_err
+                        }
+                    };
+                let mut existing_open_err: Option<String> = None;
                 if let Some(store) = self.tetra_sessions.get_mut(&tok_key) {
                     match store.open(prekey_hash, |st| {
                         match st.open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes()) {
@@ -6419,7 +6440,10 @@ impl Messenger {
                             Err(IMessageError::TetraKeyConsumed) => {
                                 Err(IMessageError::TetraKeyConsumed)
                             }
-                            Err(_) => st.open_message(&outgoing),
+                            Err(aad_err) => match st.open_message(&outgoing) {
+                                Ok(pt) => Ok(pt),
+                                Err(legacy_err) => Err(pick_tetra_open_err(aad_err, legacy_err)),
+                            },
                         }
                     }) {
                         Ok(pt) => return Ok((pt, Some(true))),
@@ -6428,7 +6452,103 @@ impl Messenger {
                                 "duplicate Tetra message (key already consumed)".into(),
                             ));
                         }
-                        Err(_) => {}
+                        Err(err) => {
+                            existing_open_err = Some(err.to_string());
+                        }
+                    }
+                }
+
+                // If an existing session rejected the signature, retry against the current
+                // resolved signing key (skipping sessions that already hold that exact key)
+                // and, if still rejected, refresh stale cached peer keys from IDS once
+                // strictly matched to `tok_key` before declaring desync.
+                if had_session
+                    && existing_open_err
+                        .as_deref()
+                        .is_some_and(|e| e.contains("signature rejected"))
+                {
+                    let try_open_with_key =
+                        |sessions: &mut HashMap<Vec<u8>, TetraSessionStore<TetraSessionState>>,
+                         cand_pub: &[u8]|
+                         -> Option<Result<Vec<u8>>> {
+                            let store = sessions.get_mut(&tok_key)?;
+                            Some(store.open(prekey_hash, |st| {
+                                if st.peer_id_pub() == cand_pub {
+                                    return Err(IMessageError::Crypto(
+                                        "message signature rejected".into(),
+                                    ));
+                                }
+                                match st.open_message_with_aad_with_peer_key(
+                                    &outgoing,
+                                    TOPIC_MADRID.as_bytes(),
+                                    cand_pub,
+                                ) {
+                                    Ok(pt) => Ok(pt),
+                                    Err(IMessageError::TetraKeyConsumed) => {
+                                        Err(IMessageError::TetraKeyConsumed)
+                                    }
+                                    Err(aad_err) => {
+                                        match st.open_message_with_peer_key(&outgoing, cand_pub) {
+                                            Ok(pt) => Ok(pt),
+                                            Err(legacy_err) => {
+                                                Err(pick_tetra_open_err(aad_err, legacy_err))
+                                            }
+                                        }
+                                    }
+                                }
+                            }))
+                        };
+
+                    if let Some(res) = try_open_with_key(&mut self.tetra_sessions, &peer_id_pub) {
+                        match res {
+                            Ok(pt) => return Ok((pt, Some(true))),
+                            Err(IMessageError::TetraKeyConsumed) => {
+                                return Err(IMessageError::Tetra(
+                                    "duplicate Tetra message (key already consumed)".into(),
+                                ));
+                            }
+                            Err(err) => {
+                                existing_open_err = Some(err.to_string());
+                            }
+                        }
+                    }
+
+                    if peer_from_cache
+                        && existing_open_err
+                            .as_deref()
+                            .is_some_and(|e| e.contains("signature rejected"))
+                    {
+                        if let Some(fresh_dev) = self.refresh_stale_peer(
+                            topic,
+                            sender_uri,
+                            Some(tok_key.as_slice()),
+                            signer,
+                        ) {
+                            refreshed_peer = true;
+                            if let Ok(fresh_pub) = extract_peer_id_pub(&fresh_dev) {
+                                let key_changed = fresh_pub != peer_id_pub;
+                                peer_dev = fresh_dev;
+                                peer_id_pub = fresh_pub;
+                                if key_changed {
+                                    if let Some(res) =
+                                        try_open_with_key(&mut self.tetra_sessions, &peer_id_pub)
+                                    {
+                                        match res {
+                                            Ok(pt) => return Ok((pt, Some(true))),
+                                            Err(IMessageError::TetraKeyConsumed) => {
+                                                return Err(IMessageError::Tetra(
+                                                    "duplicate Tetra message (key already consumed)"
+                                                        .into(),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                existing_open_err = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -6452,9 +6572,13 @@ impl Messenger {
                             (!peer_dev.participant.trim().is_empty())
                                 .then(|| peer_dev.participant.clone())
                         });
+                    let open_detail = existing_open_err
+                        .as_deref()
+                        .map(|e| format!(", open_err={e}"))
+                        .unwrap_or_default();
                     return Err(IMessageError::TetraRatchetDesync {
                         reason: format!(
-                            "{kind} (had_session={had_session}, kem_len={kem_len:?})"
+                            "{kind} (had_session={had_session}, kem_len={kem_len:?}{open_detail})"
                         ),
                         peer_token: tok_key,
                         peer_uri,
@@ -6465,19 +6589,62 @@ impl Messenger {
                 // New incoming PQ3 initiation (has 1568-byte kem_encap and used_registered_keys).
                 let receiver_uri = target_uri
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&self.self_handle);
-                let ids = TetraConversationIds {
-                    sender_uri: sender_uri.unwrap_or_default().as_bytes().to_vec(),
-                    sender_push_token: peer_dev.push_token.clone(),
-                    sender_id_pub: peer_id_pub.clone(),
-                    receiver_uri: receiver_uri.as_bytes().to_vec(),
-                    receiver_push_token: self.courier.token().to_vec(),
-                    receiver_id_pub: ngm.device_public_compact().to_vec(),
+                    .unwrap_or(&self.self_handle)
+                    .to_owned();
+                let open_init = |pub_key: &[u8],
+                                 sender_tok: &[u8],
+                                 courier_tok: &[u8]|
+                 -> Result<(TetraSessionState, Vec<u8>)> {
+                    let ids = TetraConversationIds {
+                        sender_uri: sender_uri.unwrap_or_default().as_bytes().to_vec(),
+                        sender_push_token: sender_tok.to_vec(),
+                        sender_id_pub: pub_key.to_vec(),
+                        receiver_uri: receiver_uri.as_bytes().to_vec(),
+                        receiver_push_token: courier_tok.to_vec(),
+                        receiver_id_pub: ngm.device_public_compact().to_vec(),
+                    };
+                    let mut state =
+                        TetraSessionState::from_receiver_wire(&ngm, wire, &ids, pub_key)?;
+                    let pt = match state.open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes()) {
+                        Ok(pt) => pt,
+                        Err(aad_err) => match state.open_message(&outgoing) {
+                            Ok(pt) => pt,
+                            Err(legacy_err) => {
+                                return Err(pick_tetra_open_err(aad_err, legacy_err));
+                            }
+                        },
+                    };
+                    Ok((state, pt))
                 };
-                let mut state = TetraSessionState::from_receiver_wire(&ngm, wire, &ids, &peer_id_pub)?;
-                let pt = state
-                    .open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes())
-                    .or_else(|_| state.open_message(&outgoing))?;
+                let courier_tok = self.courier.token().to_vec();
+                let (state, pt) = match open_init(&peer_id_pub, &tok_key, &courier_tok) {
+                    Ok(res) => res,
+                    Err(init_err)
+                        if peer_from_cache
+                            && !refreshed_peer
+                            && init_err.to_string().contains("signature rejected") =>
+                    {
+                        if let Some(fresh_dev) = self.refresh_stale_peer(
+                            topic,
+                            sender_uri,
+                            Some(tok_key.as_slice()),
+                            signer,
+                        ) {
+                            if let Ok(fresh_pub) = extract_peer_id_pub(&fresh_dev) {
+                                if fresh_pub != peer_id_pub {
+                                    open_init(&fresh_pub, &tok_key, &courier_tok)?
+                                } else {
+                                    return Err(init_err);
+                                }
+                            } else {
+                                return Err(init_err);
+                            }
+                        } else {
+                            return Err(init_err);
+                        }
+                    }
+                    Err(init_err) => return Err(init_err),
+                };
                 let hash = prekey_hash.unwrap_or_default().to_vec();
                 match self.tetra_sessions.get_mut(&tok_key) {
                     Some(store) => store.promote_new(SessionEntry {
@@ -8885,11 +9052,9 @@ mod tests {
         let nack_dict = nack_val.as_dictionary().unwrap();
         assert_eq!(nack_dict.get("c").and_then(plist::Value::as_signed_integer), Some(120));
         assert_eq!(nack_dict.get("fR").and_then(plist::Value::as_signed_integer), Some(200));
-        assert!(
-            nack_dict
-                .get("fRM")
-                .and_then(plist::Value::as_string)
-                .is_some_and(|s| s.contains("Tetra"))
+        assert_eq!(
+            nack_dict.get("fRM").and_then(plist::Value::as_string),
+            Some("MessageProtection.TetraAKE-0")
         );
         assert_eq!(
             nack_dict.get("fU").and_then(plist::Value::as_data).map(uuid_string).as_deref(),
@@ -10679,5 +10844,234 @@ mod tests {
             &mut staged_ec,
         );
         assert!(wrap_err.is_err(), "u32::MAX NGM-EC counter must fail closed");
+    }
+
+    #[test]
+    fn tetra_existing_session_desync_preserves_open_err_and_sends_ratcheting_nack() {
+        let alice_id = IdsMessageIdentity::generate().unwrap();
+        let bob_id = IdsMessageIdentity::generate().unwrap();
+        let alice_ngm = NgmIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let bob_other_ngm = NgmIdentity::generate().unwrap();
+        let alice_pub = alice_ngm.device_public_compact();
+        let bob_pub = bob_ngm.device_public_compact();
+        let bob_other_pub = bob_other_ngm.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob_ngm, &bob_pub).unwrap();
+        let bob_other_bundle = crate::tetra::bundle_for(&bob_other_ngm, &bob_other_pub).unwrap();
+        let alice_bundle = crate::tetra::bundle_for(&alice_ngm, &alice_pub).unwrap();
+        let alice_tok = vec![0xD1; 32];
+        let alice_session_tok = vec![0xD2; 16];
+        let bob_tok = vec![0xE1; 32];
+
+        let ids_valid = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: alice_tok.clone(),
+            sender_id_pub: alice_pub.to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: bob_tok.clone(),
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+        // Establish a real persisted session on Bob from Alice's initiation.
+        let mut alice_valid =
+            TetraSessionState::from_sender(&alice_ngm, &bob_bundle, &ids_valid).unwrap();
+        let init_out = alice_valid
+            .seal_message_with_aad(&alice_ngm, b"hello", TOPIC_MADRID.as_bytes())
+            .unwrap();
+        let init_wire = init_out.encode();
+
+        let mut bob_messenger = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(bob_tok.clone()),
+            bob_id,
+            "mailto:bob@example.com".into(),
+        );
+        bob_messenger.ngm = Some(bob_ngm);
+        let alice_dev = DeviceTarget {
+            participant: "mailto:alice@example.com".into(),
+            push_token: alice_tok.clone(),
+            session_token: alice_session_tok.clone(),
+            identity: alice_id.public_identity(),
+            ngm: None,
+            tetra: Some(alice_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let mut known = HashMap::new();
+        known.insert(alice_tok.clone(), alice_dev);
+
+        let make_c100 = |guid: &str, enc_p: &[u8]| ApnsNotification {
+            topic_hash: topic_sha1(TOPIC_MADRID),
+            payload: write_bplist(&BValue::Dict(vec![
+                ("c".into(), BValue::UInt(100)),
+                ("E".into(), BValue::str("pair-tetra")),
+                ("P".into(), BValue::data(enc_p)),
+                ("U".into(), BValue::data(&parse_uuid_bytes(guid).unwrap())),
+                ("sP".into(), BValue::str("mailto:alice@example.com")),
+                ("tP".into(), BValue::str("mailto:bob@example.com")),
+                ("t".into(), BValue::data(&alice_tok)),
+            ])),
+            message_id: vec![0, 0, 0, 1],
+            token: vec![],
+        };
+
+        bob_messenger.pending_notifications.push_back(make_c100(
+            "11111111-1111-4111-8111-111111111111",
+            &init_wire,
+        ));
+        let evs_init = bob_messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert_eq!(evs_init.len(), 1);
+        assert!(bob_messenger.tetra_sessions.contains_key(&alice_tok));
+
+        // Now Alice sends a continuation packet (no `used_registered_keys`, 1088B or None KEM)
+        // from a DIVERGED session root so `store.open` fails with an indicator mismatch.
+        let ids_other = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: alice_tok.clone(),
+            sender_id_pub: alice_pub.to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: bob_tok.clone(),
+            receiver_id_pub: bob_other_pub.to_vec(),
+        };
+        let mut alice_diverged =
+            TetraSessionState::from_sender(&alice_ngm, &bob_other_bundle, &ids_other).unwrap();
+        let _ = alice_diverged
+            .seal_message_with_aad(&alice_ngm, b"init-other", TOPIC_MADRID.as_bytes())
+            .unwrap();
+        let bad_cont = alice_diverged
+            .seal_message_with_aad(&alice_ngm, b"diverged-cont", TOPIC_MADRID.as_bytes())
+            .unwrap();
+        // Force a continuation packet without `used_registered_keys` (as after first reply).
+        let mut bad_wire = bad_cont.wire().clone();
+        bad_wire.used_registered_keys = None;
+        bad_wire.sign(&alice_ngm, TOPIC_MADRID.as_bytes()).unwrap();
+        let bad_bytes = TetraOutgoing::Message(bad_wire).encode();
+
+        let bad_guid = "22222222-2222-4222-8222-222222222222";
+        bob_messenger
+            .pending_notifications
+            .push_back(make_c100(bad_guid, &bad_bytes));
+        let evs_bad = bob_messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert_eq!(evs_bad.len(), 1);
+        match &evs_bad[0] {
+            ReceivedEvent::DecodeError { command, error, .. } => {
+                assert_eq!(*command, 100);
+                assert!(
+                    error.contains("had_session=true"),
+                    "expected had_session=true in error: {error}"
+                );
+                assert!(
+                    error.contains("open_err="),
+                    "had_session=true desync must preserve inner store.open error: {error}"
+                );
+            }
+            other => panic!("expected DecodeError, got {other:?}"),
+        }
+
+        let sent = bob_messenger.courier.take_captured_messages();
+        assert_eq!(sent.len(), 1);
+        let nack_val: plist::Value = plist::from_bytes(&sent[0].1).unwrap();
+        let nack_dict = nack_val.as_dictionary().unwrap();
+        assert_eq!(
+            nack_dict.get("fRM").and_then(plist::Value::as_string),
+            Some("MessageProtection.TetraRatchetingErrors-0"),
+            "had_session=true desync must emit Apple's MessageProtection.TetraRatchetingErrors-0 fRM"
+        );
+        assert!(
+            !bob_messenger.tetra_sessions.contains_key(&alice_tok),
+            "stale session must be evicted when c=120 NACK is emitted"
+        );
+    }
+
+    #[test]
+    fn tetra_existing_session_recovers_when_peer_cache_has_rotated_signing_key() {
+        let alice_id = IdsMessageIdentity::generate().unwrap();
+        let bob_id = IdsMessageIdentity::generate().unwrap();
+        let alice_old_ngm = NgmIdentity::generate().unwrap();
+        let alice_new_ngm = NgmIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let alice_old_pub = alice_old_ngm.device_public_compact();
+        let alice_new_pub = alice_new_ngm.device_public_compact();
+        let bob_pub = bob_ngm.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob_ngm, &bob_pub).unwrap();
+        let alice_old_bundle = crate::tetra::bundle_for(&alice_old_ngm, &alice_old_pub).unwrap();
+        let alice_new_bundle = crate::tetra::bundle_for(&alice_new_ngm, &alice_new_pub).unwrap();
+        let alice_tok = vec![0xF1; 32];
+        let bob_tok = vec![0xF2; 32];
+
+        let ids = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: alice_tok.clone(),
+            sender_id_pub: alice_old_pub.to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: bob_tok.clone(),
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+        let mut alice_state =
+            TetraSessionState::from_sender(&alice_old_ngm, &bob_bundle, &ids).unwrap();
+        let m1 = alice_state
+            .seal_message_with_aad(&alice_old_ngm, b"msg-one", TOPIC_MADRID.as_bytes())
+            .unwrap();
+        let m2 = alice_state
+            .seal_message_with_aad(&alice_new_ngm, b"msg-two-rotated", TOPIC_MADRID.as_bytes())
+            .unwrap();
+
+        let mut bob_messenger = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(bob_tok),
+            bob_id,
+            "mailto:bob@example.com".into(),
+        );
+        bob_messenger.ngm = Some(bob_ngm);
+        let mut alice_dev = DeviceTarget {
+            participant: "mailto:alice@example.com".into(),
+            push_token: alice_tok.clone(),
+            session_token: vec![0x11; 16],
+            identity: alice_id.public_identity(),
+            ngm: None,
+            tetra: Some(alice_old_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        bob_messenger
+            .peer_cache
+            .insert((TOPIC_MADRID.to_owned(), alice_tok.clone()), alice_dev.clone());
+        bob_messenger
+            .peer_cache_ts
+            .insert((TOPIC_MADRID.to_owned(), alice_tok.clone()), Instant::now());
+
+        let (pt1, ver1) = bob_messenger
+            .open_incoming_payload(
+                "pair-tetra",
+                &m1.encode(),
+                Some("mailto:alice@example.com"),
+                Some("mailto:bob@example.com"),
+                Some(&alice_tok),
+                None,
+            )
+            .unwrap();
+        assert_eq!(pt1, b"msg-one");
+        assert_eq!(ver1, Some(true));
+
+        // Update peer_cache with Alice's rotated signing key; persisted TetraSessionState
+        // still holds `alice_old_pub`, and must recover seamlessly without dropping the ratchet.
+        alice_dev.tetra = Some(alice_new_bundle);
+        bob_messenger
+            .peer_cache
+            .insert((TOPIC_MADRID.to_owned(), alice_tok.clone()), alice_dev);
+        let (pt2, ver2) = bob_messenger
+            .open_incoming_payload(
+                "pair-tetra",
+                &m2.encode(),
+                Some("mailto:alice@example.com"),
+                Some("mailto:bob@example.com"),
+                Some(&alice_tok),
+                None,
+            )
+            .unwrap();
+        assert_eq!(pt2, b"msg-two-rotated");
+        assert_eq!(ver2, Some(true));
+        assert!(bob_messenger.tetra_sessions.contains_key(&alice_tok));
     }
 }

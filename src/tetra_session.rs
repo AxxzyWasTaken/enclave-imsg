@@ -736,6 +736,11 @@ impl TetraSessionState {
         }
     }
 
+    /// Compact P-256 signing public key currently bound to this peer session.
+    pub fn peer_id_pub(&self) -> &[u8] {
+        &self.peer_id_pub
+    }
+
     pub fn open_message(&mut self, outgoing: &TetraOutgoing) -> Result<Vec<u8>> {
         self.open_message_with_aad(outgoing, &[])
     }
@@ -745,8 +750,46 @@ impl TetraSessionState {
         outgoing: &TetraOutgoing,
         authenticated_data: &[u8],
     ) -> Result<Vec<u8>> {
+        self.open_message_with_aad_inner(outgoing, authenticated_data, None)
+    }
+
+    /// Verify and open an incoming Tetra message against an alternate candidate peer
+    /// signing public key (e.g. refreshed from IDS after a stale-cache mismatch).
+    /// Commits `self.peer_id_pub` alongside the ratchet only after signature and
+    /// message-key indicator verification both succeed.
+    pub fn open_message_with_peer_key(
+        &mut self,
+        outgoing: &TetraOutgoing,
+        candidate_peer_id_pub: &[u8],
+    ) -> Result<Vec<u8>> {
+        self.open_message_with_aad_with_peer_key(outgoing, &[], candidate_peer_id_pub)
+    }
+
+    /// Verify and open an incoming Tetra message with AAD against an alternate candidate
+    /// peer signing public key. Commits `self.peer_id_pub` alongside the ratchet only
+    /// after signature and message-key indicator verification both succeed.
+    pub fn open_message_with_aad_with_peer_key(
+        &mut self,
+        outgoing: &TetraOutgoing,
+        authenticated_data: &[u8],
+        candidate_peer_id_pub: &[u8],
+    ) -> Result<Vec<u8>> {
+        self.open_message_with_aad_inner(
+            outgoing,
+            authenticated_data,
+            Some(candidate_peer_id_pub),
+        )
+    }
+
+    fn open_message_with_aad_inner(
+        &mut self,
+        outgoing: &TetraOutgoing,
+        authenticated_data: &[u8],
+        candidate_peer_id_pub: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
         let wire = outgoing.wire();
-        if !wire.verify_signature(&self.peer_id_pub, authenticated_data)? {
+        let verify_key = candidate_peer_id_pub.unwrap_or(&self.peer_id_pub);
+        if !wire.verify_signature(verify_key, authenticated_data)? {
             return Err(crypto_err("message signature rejected"));
         }
         if let Some(version) = wire.message_version {
@@ -900,6 +943,9 @@ impl TetraSessionState {
             }
         }
         chain.discard(u64::from(index));
+        if let Some(new_pub) = candidate_peer_id_pub {
+            self.peer_id_pub = new_pub.to_vec();
+        }
         let inner = open_inner(wire.ciphertext.as_deref().ok_or_else(|| crypto_err("missing ciphertext"))?, &message_key)?;
         inner.plaintext.ok_or_else(|| crypto_err("missing plaintext"))
     }
@@ -1673,5 +1719,62 @@ mod tests {
         bob_state.my_kem768_dk = None;
         bob_state.prev_kem768_dk = None;
         assert_eq!(bob_state.open_message(&m5).unwrap(), b"m5");
+    }
+
+    #[test]
+    fn open_message_with_aad_with_peer_key_commits_only_on_success() {
+        let alice_old = NgmIdentity::generate().unwrap();
+        let alice_new = NgmIdentity::generate().unwrap();
+        let unrelated = NgmIdentity::generate().unwrap();
+        let bob = NgmIdentity::generate().unwrap();
+        let alice_old_pub = alice_old.device_public_compact();
+        let alice_new_pub = alice_new.device_public_compact();
+        let unrelated_pub = unrelated.device_public_compact();
+        let bob_pub = bob.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob, &bob_pub).unwrap();
+        let ids = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: vec![0x11; 32],
+            sender_id_pub: alice_old_pub.to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: vec![0x22; 32],
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+
+        let mut alice_state = TetraSessionState::from_sender(&alice_old, &bob_bundle, &ids).unwrap();
+        let m1 = alice_state
+            .seal_message_with_aad(&alice_old, b"m1", b"com.apple.madrid")
+            .unwrap();
+        let mut bob_state =
+            TetraSessionState::from_receiver_wire(&bob, m1.wire(), &ids, &alice_old_pub).unwrap();
+        assert_eq!(
+            bob_state
+                .open_message_with_aad(&m1, b"com.apple.madrid")
+                .unwrap(),
+            b"m1"
+        );
+
+        // Next message is signed with Alice's rotated signing key (`alice_new`).
+        let m2 = alice_state
+            .seal_message_with_aad(&alice_new, b"m2-rotated", b"com.apple.madrid")
+            .unwrap();
+        assert!(bob_state
+            .open_message_with_aad(&m2, b"com.apple.madrid")
+            .is_err());
+
+        // Candidate key that fails signature verification MUST NOT mutate `peer_id_pub`.
+        assert!(bob_state
+            .open_message_with_aad_with_peer_key(&m2, b"com.apple.madrid", &unrelated_pub)
+            .is_err());
+        assert_eq!(bob_state.peer_id_pub, alice_old_pub.to_vec());
+
+        // Valid rotated key decrypts and commits `peer_id_pub`.
+        assert_eq!(
+            bob_state
+                .open_message_with_aad_with_peer_key(&m2, b"com.apple.madrid", &alice_new_pub)
+                .unwrap(),
+            b"m2-rotated"
+        );
+        assert_eq!(bob_state.peer_id_pub, alice_new_pub.to_vec());
     }
 }
