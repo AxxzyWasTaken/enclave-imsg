@@ -2662,12 +2662,15 @@ fn encode_topic_token_key(topic: &str, tok: &[u8]) -> String {
 
 fn decode_topic_token_key(raw: &str) -> Option<(String, Vec<u8>)> {
     if let Some((topic, hex_part)) = raw.split_once('|') {
-        if topic.is_empty() {
+        if topic.trim().is_empty() || hex_part.is_empty() {
             return None;
         }
         let tok = hex::decode(hex_part).ok()?;
         Some((topic.to_owned(), tok))
     } else {
+        if raw.is_empty() {
+            return None;
+        }
         let tok = hex::decode(raw).ok()?;
         Some((TOPIC_MADRID.to_owned(), tok))
     }
@@ -3565,7 +3568,7 @@ impl Messenger {
         }
         let has_remote_recipient = recipients.iter().any(|r| !self.is_self_handle(r));
         if has_remote_recipient && peer_count == 0 {
-            return Err(IMessageError::Protocol(
+            return Err(IMessageError::NoRecipientDevices(
                 "cannot send iMessage: no registered iMessage devices found for recipient(s) \
                  (contact may be SMS-only; pair iPhone Text Message Forwarding for SMS)"
                     .into(),
@@ -10328,12 +10331,21 @@ mod tests {
         ));
         assert!(matches!(
             &events[3],
-            ReceivedEvent::SmsRelay(SmsRelayEvent::SendConfirmed { guid: Some(g), status: 0 })
+            ReceivedEvent::SmsRelay(SmsRelayEvent::SendConfirmed {
+                guid: Some(g),
+                status: 0,
+                verified: None,
+            })
             if g == &sms_guid
         ));
         assert!(matches!(
             &events[4],
-            ReceivedEvent::SmsRelay(SmsRelayEvent::SendFailed { guid: Some(g), status: Some(500), error: Some(e) })
+            ReceivedEvent::SmsRelay(SmsRelayEvent::SendFailed {
+                guid: Some(g),
+                status: Some(500),
+                error: Some(e),
+                verified: Some(true),
+            })
             if g == &mms_guid && e == "Carrier rejected MMS"
         ));
     }

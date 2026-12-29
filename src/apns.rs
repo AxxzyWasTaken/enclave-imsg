@@ -3289,6 +3289,14 @@ impl Courier {
             .unwrap_or_default()
     }
 
+    /// Underlying Unix file descriptor of the live APNs TCP socket, allowing
+    /// callers to wait directly in `poll(2)` / `epoll(2)` without scanning `/proc/self/fd`.
+    #[cfg(unix)]
+    pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd as _;
+        self.stream.get_ref().as_raw_fd()
+    }
+
     /// Connect to a randomly selected `<1..50>-courier.push.apple.com:5223` host,
     /// perform the `0x07` Connect / `0x08` ConnectAck handshake, and return a
     /// live `Courier`.

@@ -685,16 +685,19 @@ pub enum SmsRelayEvent {
     SendConfirmed {
         guid: Option<String>,
         status: i64,
+        verified: Option<bool>,
     },
     SendFailed {
         guid: Option<String>,
         status: Option<i64>,
         error: Option<String>,
+        verified: Option<bool>,
     },
     ReadReceipt {
         guid: Option<String>,
         sender: Option<String>,
         timestamp_ns: Option<u64>,
+        verified: Option<bool>,
     },
     Unknown {
         command: i64,
@@ -1200,7 +1203,11 @@ pub fn decode_sms_relay_event(
                 .or_else(|| dict.get("status"))
                 .and_then(plist::Value::as_signed_integer)
                 .unwrap_or(0);
-            Ok(SmsRelayEvent::SendConfirmed { guid, status })
+            Ok(SmsRelayEvent::SendConfirmed {
+                guid,
+                status,
+                verified: meta.verified,
+            })
         }
         CMD_SMS_READ_RECEIPT => {
             let guid = dict_guid(dict, &["g", "guid", "fU", "U"], meta.uuid.as_deref());
@@ -1220,6 +1227,7 @@ pub fn decode_sms_relay_event(
                 guid,
                 sender,
                 timestamp_ns,
+                verified: meta.verified,
             })
         }
         CMD_SMS_SEND_ERROR => {
@@ -1239,6 +1247,7 @@ pub fn decode_sms_relay_event(
                 guid,
                 status,
                 error,
+                verified: meta.verified,
             })
         }
         _ => Ok(SmsRelayEvent::Unknown {
@@ -1473,6 +1482,7 @@ mod tests {
             SmsRelayEvent::SendConfirmed {
                 guid: Some("MSG-1".into()),
                 status: 0,
+                verified: Some(true),
             }
         );
 
@@ -1491,6 +1501,7 @@ mod tests {
                 guid: Some("MSG-1".into()),
                 sender: Some("+14155550123".into()),
                 timestamp_ns: Some(777),
+                verified: Some(true),
             }
         );
 
@@ -1509,6 +1520,7 @@ mod tests {
                 guid: Some("MSG-2".into()),
                 status: Some(503),
                 error: Some("No cellular service on paired iPhone".into()),
+                verified: Some(true),
             }
         );
     }

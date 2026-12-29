@@ -96,6 +96,19 @@ pub enum IMessageError {
     /// Wire protocol violation or downgrade rejection.
     #[error("Protocol error: {0}")]
     Protocol(String),
+
+    /// Recipient handle(s) have zero registered iMessage devices on IDS
+    /// (typically SMS-only or unregistered contacts).
+    #[error("No recipient iMessage devices: {0}")]
+    NoRecipientDevices(String),
+}
+
+impl IMessageError {
+    /// Return `true` if this error indicates that remote recipients have no
+    /// registered iMessage devices (eligible for SMS/MMS relay fallback).
+    pub fn is_no_recipient_devices(&self) -> bool {
+        matches!(self, Self::NoRecipientDevices(_))
+    }
 }
 
 impl std::fmt::Debug for IMessageError {
@@ -131,6 +144,7 @@ impl std::fmt::Debug for IMessageError {
                 .finish(),
             Self::Storage(s) => f.debug_tuple("Storage").field(s).finish(),
             Self::Protocol(s) => f.debug_tuple("Protocol").field(s).finish(),
+            Self::NoRecipientDevices(s) => f.debug_tuple("NoRecipientDevices").field(s).finish(),
         }
     }
 }
