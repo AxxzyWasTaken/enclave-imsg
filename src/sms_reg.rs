@@ -503,6 +503,21 @@ pub struct OutgoingSmsMessage {
     pub service: String,
 }
 
+/// Return `true` when `c` belongs to the GSM 03.38 7-bit basic character set
+/// (single septet). Note that ASCII backtick `` ` `` is NOT in GSM-7 and forces UCS-2;
+/// `^ { } \ [ ~ ] | €` are in the GSM-7 extension table (2 septets each).
+fn is_gsm7_basic_char(c: char) -> bool {
+    matches!(
+        c,
+        '@' | '£' | '$' | '¥' | 'è' | 'é' | 'ù' | 'ì' | 'ò' | 'Ç' | '\n' | 'Ø' | 'ø' | '\r'
+            | 'Å' | 'å' | 'Δ' | '_' | 'Φ' | 'Γ' | 'Λ' | 'Ω' | 'Π' | 'Ψ' | 'Σ' | 'Θ' | 'Ξ'
+            | 'Æ' | 'æ' | 'ß' | 'É' | ' ' | '!' | '"' | '#' | '¤' | '%' | '&' | '\'' | '('
+            | ')' | '*' | '+' | ',' | '-' | '.' | '/' | '0'..='9' | ':' | ';' | '<' | '='
+            | '>' | '?' | '¡' | 'A'..='Z' | 'Ä' | 'Ö' | 'Ñ' | 'Ü' | '§' | '¿' | 'a'..='z'
+            | 'ä' | 'ö' | 'ñ' | 'ü' | 'à'
+    )
+}
+
 impl OutgoingSmsMessage {
     /// Construct a new outbound SMS (automatically upgrades to MMS when `requires_mms()` is true).
     pub fn new_sms(recipients: Vec<String>, text: impl Into<String>) -> Self {
@@ -555,7 +570,8 @@ impl OutgoingSmsMessage {
     /// Return `true` when carrier/protocol constraints require MMS (`c = 144`)
     /// instead of single-segment SMS (`c = 143`): group recipients (`> 1`),
     /// subject present, media parts present, or text exceeding a single SMS
-    /// segment (160 GSM-7 characters or 70 UTF-16 code units for UCS-2 text).
+    /// segment (160 GSM 03.38 7-bit septets, counting extension characters
+    /// `^ { } \ [ ~ ] | €` as 2 septets, or 70 UTF-16 code units for UCS-2 text).
     pub fn requires_mms(&self) -> bool {
         if self.recipients.len() > 1
             || self.subject.as_deref().is_some_and(|s| !s.is_empty())
@@ -563,9 +579,20 @@ impl OutgoingSmsMessage {
         {
             return true;
         }
-        let is_gsm7_compatible = self.text.chars().all(|c| c.is_ascii() && !c.is_control() || matches!(c, '\n' | '\r'));
-        if is_gsm7_compatible {
-            self.text.chars().count() > SMS_SINGLE_SEGMENT_LIMIT
+        let mut septets = 0usize;
+        let mut gsm7 = true;
+        for c in self.text.chars() {
+            if matches!(c, '^' | '{' | '}' | '\\' | '[' | '~' | ']' | '|' | '€') {
+                septets += 2;
+            } else if is_gsm7_basic_char(c) {
+                septets += 1;
+            } else {
+                gsm7 = false;
+                break;
+            }
+        }
+        if gsm7 {
+            septets > SMS_SINGLE_SEGMENT_LIMIT
         } else {
             self.text.encode_utf16().count() > 70
         }
@@ -758,18 +785,32 @@ impl SmsRelayStateMachine {
         if resp.verified != Some(true) {
             return false;
         }
-        if let Some(devs) = refreshed_devices {
-            self.discovered = devs;
-        }
         if resp.disabled {
-            if matches!(
-                self.state,
-                SmsRelayState::Paired { .. } | SmsRelayState::PairingRequested { .. }
-            ) {
-                self.state = SmsRelayState::Disabled;
-                return true;
+            let valid_disable = match &self.state {
+                SmsRelayState::Paired { .. } => true,
+                SmsRelayState::PairingRequested {
+                    request_guid: expected_guid,
+                } => {
+                    // If the disable response carries a request_guid, require it to
+                    // match the pending pairing request.
+                    match resp.request_guid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(got) => {
+                            !expected_guid.trim().is_empty()
+                                && got.eq_ignore_ascii_case(expected_guid.trim())
+                        }
+                        None => true,
+                    }
+                }
+                _ => false,
+            };
+            if !valid_disable {
+                return false;
             }
-            return false;
+            if let Some(devs) = refreshed_devices {
+                self.discovered = devs;
+            }
+            self.state = SmsRelayState::Disabled;
+            return true;
         }
         let SmsRelayState::PairingRequested {
             request_guid: expected_guid,
@@ -777,15 +818,20 @@ impl SmsRelayStateMachine {
         else {
             return false;
         };
-        if !expected_guid.trim().is_empty() {
-            let matches_guid = resp
-                .request_guid
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|g| g.eq_ignore_ascii_case(expected_guid.trim()));
-            if !matches_guid {
-                return false;
-            }
+        let expected_trimmed = expected_guid.trim();
+        if expected_trimmed.is_empty() {
+            return false;
+        }
+        let matches_guid = resp
+            .request_guid
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|g| g.eq_ignore_ascii_case(expected_trimmed));
+        if !matches_guid {
+            return false;
+        }
+        if let Some(devs) = refreshed_devices {
+            self.discovered = devs;
         }
         if resp.accepted {
             if self.discovered.is_empty() {
@@ -1603,6 +1649,39 @@ mod tests {
         assert!(ucs2_long.requires_mms());
         assert_eq!(ucs2_long.command_id(), CMD_MMS_OUTGOING);
         assert_eq!(ucs2_long.effective_service(), "MMS");
+
+        // GSM-7 2-septet extension chars (`[`, `{`, `€`) count as 2 septets each:
+        // 80 × '[' = 160 septets (fits SMS), 81 × '[' = 162 septets (requires MMS).
+        let gsm_ext_fit = OutgoingSmsMessage::new_sms(vec!["+14155550123".into()], "[".repeat(80));
+        assert!(!gsm_ext_fit.requires_mms());
+        let gsm_ext_over = OutgoingSmsMessage::new_sms(vec!["+14155550123".into()], "[".repeat(81));
+        assert!(gsm_ext_over.requires_mms());
+
+        // Backtick '`' is NOT in GSM-7 so it triggers UCS-2 70-code-unit limit.
+        let backtick_71 =
+            OutgoingSmsMessage::new_sms(vec!["+14155550123".into()], format!("`{}", "a".repeat(70)));
+        assert!(backtick_71.requires_mms());
+
+        // Empty pending request_guid fails closed AND rejected response must NOT mutate `discovered`.
+        let mut sm_guard = SmsRelayStateMachine::new();
+        sm_guard.update_discovered_devices(vec![iphone.clone()]);
+        sm_guard.begin_pairing("   ");
+        assert!(!sm_guard.apply_enable_response(
+            &SmsRelayEnableResponse {
+                accepted: true,
+                disabled: false,
+                request_guid: Some("ANY".into()),
+                pin: None,
+                reason: None,
+                verified: Some(true),
+            },
+            Some(vec![]),
+        ));
+        assert_eq!(
+            sm_guard.discovered_devices().len(),
+            1,
+            "rejected enable response must not overwrite discovered devices"
+        );
 
         // mark_paired then losing all discovered devices reverts to Unpaired.
         sm.mark_paired(vec![iphone]);

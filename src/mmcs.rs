@@ -217,6 +217,7 @@ pub fn media_type_for_extension(ext_or_filename: &str) -> Option<MediaTypeInfo> 
     };
     match ext.to_ascii_lowercase().as_str() {
         "heic" | "heif" => Some(MEDIA_HEIC),
+        "avif" => Some(MEDIA_AVIF),
         "jpg" | "jpeg" => Some(MEDIA_JPEG),
         "png" => Some(MEDIA_PNG),
         "gif" => Some(MEDIA_GIF),
@@ -243,6 +244,7 @@ pub fn media_type_for_mime(mime: &str) -> Option<MediaTypeInfo> {
         "image/heic" | "image/heif" | "image/heic-sequence" | "image/heif-sequence" => {
             Some(MEDIA_HEIC)
         }
+        "image/avif" => Some(MEDIA_AVIF),
         "image/jpeg" | "image/jpg" => Some(MEDIA_JPEG),
         "image/png" => Some(MEDIA_PNG),
         "image/gif" => Some(MEDIA_GIF),
@@ -265,6 +267,7 @@ pub fn media_type_for_mime(mime: &str) -> Option<MediaTypeInfo> {
 pub fn media_type_for_uti(uti: &str) -> Option<MediaTypeInfo> {
     match uti.trim().to_ascii_lowercase().as_str() {
         "public.heic" | "public.heif" | "public.heif-standard" => Some(MEDIA_HEIC),
+        "public.avif" => Some(MEDIA_AVIF),
         "public.jpeg" => Some(MEDIA_JPEG),
         "public.png" => Some(MEDIA_PNG),
         "com.compuserve.gif" => Some(MEDIA_GIF),
