@@ -75,6 +75,28 @@ const COURIER_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Steady-state courier socket read/write timeout after TLS handshake completes.
 const COURIER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum time to wait for a `0x0D` KeepAliveAck (or any inbound courier frame)
+/// after sending a `0x0C` KeepAlive ping before declaring the socket half-open/dead.
+pub const DEFAULT_KEEPALIVE_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default idle interval without any inbound courier traffic after which
+/// `check_liveness()` automatically sends a `0x0C` KeepAlive ping so NAT/Wi-Fi
+/// blackholes are detected promptly instead of stalling for hours.
+pub const DEFAULT_IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(180);
+
+/// Wall-clock vs monotonic-clock divergence threshold indicating host sleep/resume.
+const DEFAULT_SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(30);
+
+/// Linux TCP keepalive & unacknowledged-retransmit parameters for half-open detection.
+#[cfg(target_os = "linux")]
+const COURIER_TCP_KEEPIDLE_SECS: libc::c_int = 45;
+#[cfg(target_os = "linux")]
+const COURIER_TCP_KEEPINTVL_SECS: libc::c_int = 10;
+#[cfg(target_os = "linux")]
+const COURIER_TCP_KEEPCNT: libc::c_int = 3;
+#[cfg(target_os = "linux")]
+const COURIER_TCP_USER_TIMEOUT_MS: libc::c_uint = 20_000;
+
 /// Maximum distinct courier shards tried per automatic connect call when rotating on failure.
 const COURIER_ROTATION_ATTEMPTS: usize = 2;
 
@@ -139,13 +161,17 @@ pub const TOPIC_FACETIME_VIDEO: &str = "com.apple.private.alloy.facetime.video";
 /// APNs topic for Apple QuickRelay allocations (`com.apple.private.alloy.quickrelay`).
 pub const TOPIC_QUICKRELAY: &str = "com.apple.private.alloy.quickrelay";
 
-/// Default APNs topics subscribed for full iMessage + IDS + FaceTime signaling.
+/// APNs topic for iPhone SMS / MMS Text Message Forwarding relay (`com.apple.private.alloy.sms`).
+pub const TOPIC_SMS_RELAY: &str = "com.apple.private.alloy.sms";
+
+/// Default APNs topics subscribed for full iMessage + IDS + FaceTime + SMS relay signaling.
 pub const DEFAULT_APNS_TOPICS: &[&str] = &[
     TOPIC_MADRID,
     TOPIC_PRIVATE_IDS,
     TOPIC_FACETIME_MULTI,
     TOPIC_FACETIME_VIDEO,
     TOPIC_QUICKRELAY,
+    TOPIC_SMS_RELAY,
 ];
 
 /// EMSA-PKCS1-v1_5 DigestInfo prefix for SHA-1 (RFC 8017 §9.2).
@@ -3198,6 +3224,11 @@ pub struct Courier {
     next_id: u32,
     enabled_topics: Vec<String>,
     poisoned: bool,
+    last_inbound_at: Instant,
+    pending_keepalive_since: Option<Instant>,
+    keepalive_ack_timeout: Duration,
+    idle_keepalive_interval: Option<Duration>,
+    last_clock_pair: (Instant, SystemTime),
     #[cfg(test)]
     outbound_capture: Option<Vec<(String, Vec<u8>)>>,
 }
@@ -3227,6 +3258,8 @@ impl Courier {
         let sni = rustls::pki_types::ServerName::try_from(DEFAULT_COURIER_HOSTNAME.to_owned())
             .expect("valid courier SNI");
         let conn = rustls::ClientConnection::new(tls_cfg, sni).expect("client connection");
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
         Self {
             stream: rustls::StreamOwned::new(conn, tcp),
             token,
@@ -3239,6 +3272,11 @@ impl Courier {
                 "com.apple.private.ids".to_owned(),
             ],
             poisoned: false,
+            last_inbound_at: now_mono,
+            pending_keepalive_since: None,
+            keepalive_ack_timeout: DEFAULT_KEEPALIVE_ACK_TIMEOUT,
+            idle_keepalive_interval: Some(DEFAULT_IDLE_KEEPALIVE_INTERVAL),
+            last_clock_pair: (now_mono, now_wall),
             outbound_capture: capture.then(Vec::new),
         }
     }
@@ -3343,6 +3381,7 @@ impl Courier {
 
         let tcp = connect_tcp_with_timeout(host, port, COURIER_TCP_CONNECT_TIMEOUT)?;
         let _ = tcp.set_nodelay(true);
+        configure_tcp_keepalive(&tcp);
         let _ = tcp.set_read_timeout(Some(COURIER_TLS_HANDSHAKE_TIMEOUT));
         let _ = tcp.set_write_timeout(Some(COURIER_TLS_HANDSHAKE_TIMEOUT));
 
@@ -3358,6 +3397,8 @@ impl Courier {
         rand::rngs::OsRng.fill_bytes(&mut id_seed);
         let next_id = (u32::from_be_bytes(id_seed) & 0x7FFF_FFFF).max(1);
 
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
         let mut courier = Self {
             stream,
             token: prev_token.unwrap_or(&[]).to_vec(),
@@ -3367,6 +3408,11 @@ impl Courier {
             next_id,
             enabled_topics: Vec::new(),
             poisoned: false,
+            last_inbound_at: now_mono,
+            pending_keepalive_since: None,
+            keepalive_ack_timeout: DEFAULT_KEEPALIVE_ACK_TIMEOUT,
+            idle_keepalive_interval: Some(DEFAULT_IDLE_KEEPALIVE_INTERVAL),
+            last_clock_pair: (now_mono, now_wall),
             #[cfg(test)]
             outbound_capture: None,
         };
@@ -3429,10 +3475,109 @@ impl Courier {
         &self.alpn
     }
 
-    /// Return `true` when this courier stream has suffered a framing/cache desync or fatal I/O
-    /// error and must be reconnected before reuse.
+    /// Return `true` when this courier stream has suffered a framing/cache desync,
+    /// keepalive ack timeout, or fatal I/O error and must be reconnected before reuse.
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    /// Monotonic timestamp of the most recent packet received from the courier.
+    pub fn last_inbound_at(&self) -> Instant {
+        self.last_inbound_at
+    }
+
+    /// Whether a client-initiated `0x0C` KeepAlive ping is still awaiting a `0x0D` KeepAliveAck.
+    pub fn has_pending_keepalive(&self) -> bool {
+        self.pending_keepalive_since.is_some()
+    }
+
+    /// Override the maximum time a `0x0C` KeepAlive may go unacknowledged before
+    /// the courier poisons itself and forces a reconnect.
+    pub fn set_keepalive_ack_timeout(&mut self, timeout: Duration) {
+        self.keepalive_ack_timeout = timeout.max(Duration::from_millis(100));
+    }
+
+    /// Override (or disable with `None`) the automatic idle `0x0C` KeepAlive interval
+    /// checked during `check_liveness()` / `read_packet_timeout()`.
+    pub fn set_idle_keepalive_interval(&mut self, interval: Option<Duration>) {
+        self.idle_keepalive_interval = interval;
+    }
+
+    /// Re-send `SetState(1)` -> empty `Filter` -> `Filter(enabled_topics)` on the
+    /// live connection (useful after network handoff or topic changes).
+    pub fn resubscribe_topics(&mut self) -> Result<()> {
+        let topics = self.enabled_topics.clone();
+        self.set_state(1)?;
+        self.filter_topics(&[])?;
+        if !topics.is_empty() {
+            self.filter_topics(&topics)?;
+        }
+        Ok(())
+    }
+
+    /// Detect a host sleep/resume jump where wall clock advanced significantly
+    /// further than monotonic clock.
+    fn detect_sleep_wake_jump(&mut self) -> Option<Duration> {
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        let (prev_mono, prev_wall) = self.last_clock_pair;
+        self.last_clock_pair = (now_mono, now_wall);
+        let mono_elapsed = now_mono.saturating_duration_since(prev_mono);
+        let wall_elapsed = now_wall.duration_since(prev_wall).ok()?;
+        let gap = wall_elapsed.saturating_sub(mono_elapsed);
+        if gap >= DEFAULT_SLEEP_JUMP_THRESHOLD {
+            Some(gap)
+        } else {
+            None
+        }
+    }
+
+    fn check_keepalive_deadline(&mut self) -> Result<()> {
+        if let Some(sent_at) = self.pending_keepalive_since {
+            let elapsed = sent_at.elapsed();
+            if elapsed >= self.keepalive_ack_timeout {
+                self.poisoned = true;
+                return Err(IMessageError::Network(format!(
+                    "APNs keepalive ack timed out after {}ms (limit {}ms); connection dead",
+                    elapsed.as_millis(),
+                    self.keepalive_ack_timeout.as_millis()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify courier liveness:
+    /// - Fails immediately if already poisoned.
+    /// - Poisons and fails if an unacknowledged `0x0C` KeepAlive exceeded `keepalive_ack_timeout`.
+    /// - If a host suspend/resume clock jump is detected (or the socket has been
+    ///   completely idle past `idle_keepalive_interval`) and no keepalive is in flight,
+    ///   proactively dispatches a `0x0C` KeepAlive probe so a dead socket is detected
+    ///   within `keepalive_ack_timeout` instead of stalling for hours.
+    pub fn check_liveness(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(IMessageError::Network(
+                "APNs courier stream desynced; reconnect required".into(),
+            ));
+        }
+        self.check_keepalive_deadline()?;
+        if let Some(sleep_gap) = self.detect_sleep_wake_jump() {
+            log::info!(
+                "APNs courier detected host sleep/wake gap (~{}s); sending liveness keepalive probe",
+                sleep_gap.as_secs()
+            );
+            if self.pending_keepalive_since.is_none() {
+                self.keepalive()?;
+            }
+        } else if self.pending_keepalive_since.is_none()
+            && self
+                .idle_keepalive_interval
+                .is_some_and(|iv| self.last_inbound_at.elapsed() >= iv)
+        {
+            log::debug!("APNs courier idle past keepalive interval; sending 0x0C KeepAlive probe");
+            self.keepalive()?;
+        }
+        Ok(())
     }
 
     /// Generate the next positive 32-bit message ID.
@@ -3631,8 +3776,20 @@ impl Courier {
     }
 
     /// Send a `0x0C` KeepAlive ping (server answers with `0x0D` KeepAliveAck).
+    ///
+    /// If a prior KeepAlive ping has already gone unacknowledged past
+    /// `keepalive_ack_timeout`, immediately poisons the courier and returns a
+    /// network error so the caller reconnects instead of writing into a dead socket.
     pub fn keepalive(&mut self) -> Result<()> {
-        self.send_packet(CMD_KEEPALIVE, &[])
+        self.check_keepalive_deadline()?;
+        self.send_packet(CMD_KEEPALIVE, &[])?;
+        self.pending_keepalive_since.get_or_insert_with(Instant::now);
+        Ok(())
+    }
+
+    /// Send a `0x0D` KeepAliveAck in reply to a server-initiated `0x0C` KeepAlive ping.
+    pub fn send_keepalive_ack(&mut self) -> Result<()> {
+        self.send_packet(CMD_KEEPALIVE_ACK, &[])
     }
 
     /// Send a `0x0F` Flush packet (`1=want_padding`).
@@ -3766,6 +3923,10 @@ impl Courier {
                 }
             }
         }
+        self.last_inbound_at = Instant::now();
+        // Any validly framed packet from Apple's courier (especially 0x0D KeepAliveAck)
+        // proves the TLS connection is live and clears any pending keepalive timer.
+        self.pending_keepalive_since = None;
         Ok(Packet { command, attrs })
     }
 
@@ -3786,13 +3947,21 @@ impl Courier {
 
     /// Read one packet with a bounded read timeout. Returns `Ok(None)` when the
     /// read times out cleanly before any packet header byte arrives.
+    ///
+    /// Enforces KeepAliveAck liveness and host sleep/wake probing so a silently
+    /// blackholed NAT or post-suspend socket fails fast and triggers reconnect.
     pub fn read_packet_timeout(&mut self, timeout: Duration) -> Result<Option<Packet>> {
-        if self.poisoned {
-            return Err(IMessageError::Network(
-                "APNs courier stream desynced; reconnect required".into(),
-            ));
-        }
-        self.set_read_timeout(Some(timeout))?;
+        self.check_liveness()?;
+        let effective_timeout = if let Some(sent_at) = self.pending_keepalive_since {
+            let rem = self.keepalive_ack_timeout.saturating_sub(sent_at.elapsed());
+            if rem.is_zero() {
+                self.check_keepalive_deadline()?;
+            }
+            timeout.min(rem).max(Duration::from_millis(1))
+        } else {
+            timeout
+        };
+        self.set_read_timeout(Some(effective_timeout))?;
         let mut cmd_buf = [0u8; 1];
         match self.stream.read(&mut cmd_buf) {
             Ok(0) => {
@@ -3811,6 +3980,7 @@ impl Courier {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
+                self.check_keepalive_deadline()?;
                 Ok(None)
             }
             Err(e) => {
@@ -3818,6 +3988,68 @@ impl Courier {
                 Err(IMessageError::Io(e))
             }
         }
+    }
+}
+
+/// Enable OS-level TCP keepalive and bounded unacknowledged-send timeout on the
+/// APNs courier socket so half-open NAT/Wi-Fi drops fail within ~20-75s instead
+/// of silently stalling for 15+ minutes.
+fn configure_tcp_keepalive(tcp: &TcpStream) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = tcp.as_raw_fd();
+        let enable: libc::c_int = 1;
+        // SAFETY: `fd` is a valid open TCP socket owned by `tcp`, and each option
+        // passes a properly sized stack-local integer pointer for that option.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&enable as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let idle = COURIER_TCP_KEEPIDLE_SECS;
+                let intvl = COURIER_TCP_KEEPINTVL_SECS;
+                let cnt = COURIER_TCP_KEEPCNT;
+                let user_timeout = COURIER_TCP_USER_TIMEOUT_MS;
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPIDLE,
+                    (&idle as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPINTVL,
+                    (&intvl as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPCNT,
+                    (&cnt as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_USER_TIMEOUT,
+                    (&user_timeout as *const libc::c_uint).cast(),
+                    std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tcp;
     }
 }
 
@@ -4077,7 +4309,16 @@ impl CourierLifecycle {
         self.topics = topics.to_vec();
     }
 
-    /// Subscribe to [`DEFAULT_APNS_TOPICS`] (iMessage + IDS + FaceTime Multi/Video + QuickRelay).
+    /// Ensure all `topics` are present in the lifecycle's subscription list without duplicates.
+    pub fn ensure_topics(&mut self, topics: &[String]) {
+        for topic in topics {
+            if !self.topics.iter().any(|existing| existing == topic) {
+                self.topics.push(topic.clone());
+            }
+        }
+    }
+
+    /// Subscribe to [`DEFAULT_APNS_TOPICS`] (iMessage + IDS + FaceTime + SMS relay).
     pub fn with_default_topics(mut self) -> Self {
         self.topics = DEFAULT_APNS_TOPICS
             .iter()
@@ -4946,5 +5187,112 @@ mod tests {
             "trickling peer stretched handshake to {elapsed:?} past hard deadline"
         );
         assert!(matches!(err, IMessageError::Network(_)));
+    }
+
+    #[test]
+    fn courier_keepalive_ack_timeout_poisons_half_open_socket() {
+        let mut courier = Courier::dummy_for_test(vec![0xAA; 32]);
+        courier.set_keepalive_ack_timeout(Duration::from_millis(120));
+        assert!(!courier.is_poisoned());
+        assert!(!courier.has_pending_keepalive());
+
+        // Simulate an in-flight 0x0C KeepAlive that was sent earlier and never ACKed.
+        courier.pending_keepalive_since = Some(Instant::now() - Duration::from_millis(200));
+        assert!(courier.has_pending_keepalive());
+
+        let err = courier
+            .read_packet_timeout(Duration::from_millis(50))
+            .expect_err("unacknowledged keepalive past deadline must fail");
+        assert!(
+            matches!(err, IMessageError::Network(ref m) if m.contains("keepalive ack timed out")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            courier.is_poisoned(),
+            "keepalive timeout must poison courier to trigger reconnect"
+        );
+
+        // Subsequent keepalive() calls on a poisoned courier also fail immediately.
+        assert!(courier.keepalive().is_err());
+    }
+
+    #[test]
+    fn courier_keepalive_clears_when_inbound_activity_arrives_and_detects_sleep_jump() {
+        let mut courier = Courier::dummy_for_test(vec![0xBB; 32]);
+        courier.set_keepalive_ack_timeout(Duration::from_secs(10));
+        courier.pending_keepalive_since = Some(Instant::now());
+        assert!(courier.check_liveness().is_ok());
+
+        // Clearing pending_keepalive_since simulates a 0x0D KeepAliveAck / inbound frame.
+        courier.pending_keepalive_since = None;
+        assert!(!courier.has_pending_keepalive());
+
+        // Simulate a 2-minute wall-clock jump (host suspended while monotonic clock paused).
+        courier.last_clock_pair = (
+            Instant::now(),
+            SystemTime::now() - Duration::from_secs(120),
+        );
+        let gap = courier
+            .detect_sleep_wake_jump()
+            .expect("2-minute wall-clock jump must be detected");
+        assert!(gap >= Duration::from_secs(100));
+        // Immediately checking again without a further jump returns None.
+        assert!(courier.detect_sleep_wake_jump().is_none());
+    }
+
+    #[test]
+    fn courier_tcp_keepalive_options_apply_cleanly_on_loopback() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let tcp = TcpStream::connect(addr).expect("loopback connect");
+        let _accepted = listener.accept().expect("loopback accept");
+        configure_tcp_keepalive(&tcp);
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    tcp.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_KEEPALIVE,
+                    (&mut val as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_ne!(val, 0, "SO_KEEPALIVE must be enabled on courier TCP sockets");
+        }
+    }
+
+    #[test]
+    fn courier_lifecycle_ensure_topics_preserves_defaults_and_sms_relay() {
+        assert!(
+            DEFAULT_APNS_TOPICS.contains(&TOPIC_SMS_RELAY),
+            "DEFAULT_APNS_TOPICS must include com.apple.private.alloy.sms"
+        );
+        let key = RsaPrivateKey::generate(1024).unwrap();
+        let mut lc = CourierLifecycle::new(vec![0x30, 0x00], key, Some(vec![1u8; 32]))
+            .with_default_topics();
+        let initial_len = lc.topics().len();
+        lc.ensure_topics(&[
+            TOPIC_MADRID.to_owned(),
+            "com.apple.private.alloy.custom".to_owned(),
+        ]);
+        assert_eq!(lc.topics().len(), initial_len + 1);
+        assert!(lc.topics().iter().any(|t| t == TOPIC_SMS_RELAY));
+        assert!(lc.topics().iter().any(|t| t == "com.apple.private.alloy.custom"));
+    }
+
+    #[test]
+    fn courier_idle_keepalive_probe_poisons_dead_socket() {
+        let mut courier = Courier::dummy_for_test(vec![0xCC; 32]);
+        courier.set_idle_keepalive_interval(Some(Duration::from_millis(10)));
+        courier.last_inbound_at = Instant::now() - Duration::from_secs(1);
+        // Un-handshaked dummy socket has a closed peer; auto-keepalive write fails and poisons.
+        assert!(courier.check_liveness().is_err());
+        assert!(courier.is_poisoned());
     }
 }

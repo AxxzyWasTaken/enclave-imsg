@@ -20,7 +20,9 @@
 //!   dispatch, `c = 255` status `5032` retry, MMCS attachment upload/download,
 //!   and strict no-downgrade PQ3/Tetra -> NGM-EC -> Legacy Pair encryption.
 
-use crate::apns::{ApnsNotification, Courier, CourierLifecycle, RsaPrivateKey};
+use crate::apns::{
+    ApnsNotification, Courier, CourierLifecycle, RsaPrivateKey, CMD_KEEPALIVE, CMD_NO_STORAGE,
+};
 use crate::error::{IMessageError, Result};
 use crate::message_ops::{
     build_balloon, build_edit, build_group_photo, build_participant_change, build_reaction,
@@ -55,8 +57,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use crate::apns::{
     DEFAULT_APNS_TOPICS, TOPIC_FACETIME_MULTI, TOPIC_FACETIME_VIDEO, TOPIC_MADRID,
-    TOPIC_PRIVATE_IDS, TOPIC_QUICKRELAY,
+    TOPIC_PRIVATE_IDS, TOPIC_QUICKRELAY, TOPIC_SMS_RELAY,
 };
+
+/// Default TTL for cached `id-query` peer targets before automatic refresh on lookup.
+pub const DEFAULT_PEER_CACHE_TTL: Duration = Duration::from_secs(600);
 
 /// Default Apple iMessage Voice Message filename (`<FILE name="Audio Message.caf">`).
 pub const AUDIO_MESSAGE_FILENAME: &str = "Audio Message.caf";
@@ -2553,10 +2558,36 @@ pub enum ReceivedEvent {
     },
 }
 
+/// Structured delivery summary returned by [`Messenger::send_with_5032_retry_report`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendDeliveryReport {
+    /// Message GUID.
+    pub guid: String,
+    /// Number of distinct remote peer devices sealed and sent.
+    pub peer_devices_sent: usize,
+    /// Number of distinct sibling own-account devices sealed and sent (self-reflection).
+    pub self_devices_sent: usize,
+    /// Number of protocol-grouped APNs envelopes written across the initial send.
+    pub envelopes_sent: usize,
+    /// Number of `c = 255` `status = 0` confirmations observed before returning.
+    pub confirmed_ok: usize,
+    /// Whether a stale-token `c = 255` rejection triggered an `id-query` refresh and retry.
+    pub retried_stale_tokens: bool,
+    /// Encryption protocols used (`"pair-tetra"`, `"pair-ec"`, `"pair"`).
+    pub protocols_used: Vec<&'static str>,
+}
+
 #[derive(Clone, Debug)]
 struct SentEnvelope {
     req_i: u64,
+    proto: &'static str,
     tokens: Vec<Vec<u8>>,
+}
+
+/// Whether a Madrid `c = 255` status indicates stale peer keys / session tokens
+/// that should be refreshed via `c = 96` `id-query` and retried once.
+fn is_retryable_c255_status(status: i64) -> bool {
+    matches!(status, 5032 | 5040 | 5041 | 5006)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2578,6 +2609,7 @@ struct Confirm5032Tracker {
     failed_5032_count: usize,
     other_err_count: usize,
     needs_retry: bool,
+    last_error_status: Option<i64>,
     envelopes: Vec<SentEnvelope>,
     seen_req_is: HashSet<u64>,
     succeeded_req_is: HashSet<u64>,
@@ -2593,6 +2625,7 @@ impl Confirm5032Tracker {
             failed_5032_count: 0,
             other_err_count: 0,
             needs_retry: false,
+            last_error_status: None,
             envelopes: envelopes.to_vec(),
             seen_req_is: HashSet::new(),
             succeeded_req_is: HashSet::new(),
@@ -2615,7 +2648,7 @@ impl Confirm5032Tracker {
             return Confirm5032Action::Unrelated;
         }
         // Deduplicate repeated confirmations carrying the same `i` so a duplicate OK
-        // cannot mask a sibling envelope's 5032.
+        // cannot mask a sibling envelope's stale-token error.
         if let Some(i) = req_i {
             if matches_req_i && !self.seen_req_is.insert(i) {
                 return Confirm5032Action::KeepWaiting;
@@ -2642,11 +2675,12 @@ impl Confirm5032Tracker {
             }
             return Confirm5032Action::KeepWaiting;
         }
-        if status == 5032
+        if is_retryable_c255_status(status)
             && (matches_guid || (confirm_uuid.is_none() && (req_i.is_none() || matches_req_i)))
         {
             self.needs_retry = true;
             self.failed_5032_count += 1;
+            self.last_error_status = Some(status);
             if let Some(i) = req_i {
                 if matches_req_i {
                     self.failed_5032_req_is.insert(i);
@@ -2660,6 +2694,7 @@ impl Confirm5032Tracker {
         }
         if matches_guid {
             self.other_err_count += 1;
+            self.last_error_status = Some(status);
             let seen = self.ok_count + self.failed_5032_count + self.other_err_count;
             if seen >= self.sent_envelopes {
                 return Confirm5032Action::QueueAndStop;
@@ -2668,6 +2703,43 @@ impl Confirm5032Tracker {
         }
         Confirm5032Action::Unrelated
     }
+}
+
+/// Deduplicate `targets` by `push_token` (skipping `own_token` and empty tokens),
+/// preferring the entry with the highest cryptographic capability (`tetra` > `ngm` > `pair`).
+///
+/// Prevents double-sealing and double-ratcheting when the same physical device is
+/// returned under multiple queried aliases (e.g., `mailto:` + `tel:` on an iPhone).
+fn deduplicate_targets<'a>(
+    targets: &'a [DeviceTarget],
+    own_token: &[u8],
+) -> Vec<&'a DeviceTarget> {
+    let rank = |t: &DeviceTarget| -> u8 {
+        if t.tetra.is_some() {
+            3
+        } else if t.ngm.is_some() {
+            2
+        } else {
+            1
+        }
+    };
+    let mut out: Vec<&'a DeviceTarget> = Vec::with_capacity(targets.len());
+    let mut index_by_token: HashMap<&'a [u8], usize> = HashMap::new();
+    for target in targets {
+        if target.push_token.is_empty() || target.push_token.as_slice() == own_token {
+            continue;
+        }
+        if let Some(&idx) = index_by_token.get(target.push_token.as_slice()) {
+            if rank(target) > rank(out[idx]) {
+                out[idx] = target;
+            }
+        } else {
+            let idx = out.len();
+            index_by_token.insert(target.push_token.as_slice(), idx);
+            out.push(target);
+        }
+    }
+    out
 }
 
 fn target_changed_from_prev(
@@ -2799,12 +2871,15 @@ pub struct Messenger {
     identity: IdsMessageIdentity,
     ngm: Option<NgmIdentity>,
     self_handle: String,
+    self_aliases: Vec<String>,
     id_query_url: String,
     min_encryption: MinEncryption,
     tetra_sessions: HashMap<Vec<u8>, TetraSessionStore<TetraSessionState>>,
     ec_send_counters: HashMap<Vec<u8>, u32>,
     ec_recv_windows: HashMap<Vec<u8>, RecvCounterWindow>,
     peer_cache: HashMap<Vec<u8>, DeviceTarget>,
+    peer_cache_ts: HashMap<Vec<u8>, Instant>,
+    peer_cache_ttl: Duration,
     pending_notifications: VecDeque<ApnsNotification>,
     mmcs_cfg: MmcsConfig,
     tetra_nack_limiter: TetraNackRateLimiter,
@@ -2815,9 +2890,8 @@ impl Messenger {
     /// [`IdsMessageIdentity`], and caller handle (`mailto:...` or `tel:...`).
     ///
     /// Preserves any topics already subscribed on `courier` (such as
-    /// `com.apple.private.alloy.sms`) while ensuring `TOPIC_MADRID`,
-    /// `TOPIC_PRIVATE_IDS`, `TOPIC_FACETIME_MULTI`, `TOPIC_FACETIME_VIDEO`, and
-    /// `TOPIC_QUICKRELAY` are included.
+    /// `com.apple.private.alloy.sms`) while ensuring all [`DEFAULT_APNS_TOPICS`]
+    /// are included.
     pub fn new(
         mut courier: Courier,
         identity: IdsMessageIdentity,
@@ -2837,12 +2911,15 @@ impl Messenger {
             identity,
             ngm: None,
             self_handle,
+            self_aliases: Vec::new(),
             id_query_url: DEFAULT_ID_QUERY_URL.to_owned(),
             min_encryption: MinEncryption::Pair,
             tetra_sessions: HashMap::new(),
             ec_send_counters: HashMap::new(),
             ec_recv_windows: HashMap::new(),
             peer_cache: HashMap::new(),
+            peer_cache_ts: HashMap::new(),
+            peer_cache_ttl: DEFAULT_PEER_CACHE_TTL,
             pending_notifications: VecDeque::new(),
             mmcs_cfg: MmcsConfig::default(),
             tetra_nack_limiter: TetraNackRateLimiter::default(),
@@ -2860,16 +2937,123 @@ impl Messenger {
             identity,
             ngm: None,
             self_handle,
+            self_aliases: Vec::new(),
             id_query_url: DEFAULT_ID_QUERY_URL.to_owned(),
             min_encryption: MinEncryption::Pair,
             tetra_sessions: HashMap::new(),
             ec_send_counters: HashMap::new(),
             ec_recv_windows: HashMap::new(),
             peer_cache: HashMap::new(),
+            peer_cache_ts: HashMap::new(),
+            peer_cache_ttl: DEFAULT_PEER_CACHE_TTL,
             pending_notifications: VecDeque::new(),
             mmcs_cfg: MmcsConfig::default(),
             tetra_nack_limiter: TetraNackRateLimiter::default(),
         }
+    }
+
+    /// Primary local handle (`mailto:...` or `tel:...`).
+    pub fn self_handle(&self) -> &str {
+        &self.self_handle
+    }
+
+    /// Additional local aliases (e.g., `tel:+1...`, secondary `mailto:...`) included
+    /// in self-device reflection queries so own iPhones/Macs always receive sent copies.
+    pub fn self_aliases(&self) -> &[String] {
+        &self.self_aliases
+    }
+
+    /// Configure additional local aliases owned by this Apple ID so self-reflection
+    /// fanout reaches sibling iPhones/iPads/Macs registered under any alias.
+    pub fn set_self_aliases(&mut self, aliases: Vec<String>) {
+        let mut deduped = Vec::new();
+        for raw in aliases {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(self.self_handle.trim()) {
+                continue;
+            }
+            if !deduped
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
+                deduped.push(trimmed.to_owned());
+            }
+        }
+        self.self_aliases = deduped;
+    }
+
+    /// Register one additional local alias (e.g., `tel:+1...`) if not already present.
+    pub fn add_self_alias(&mut self, alias: impl Into<String>) {
+        let s = alias.into();
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(self.self_handle.trim()) {
+            return;
+        }
+        if !self
+            .self_aliases
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            self.self_aliases.push(trimmed.to_owned());
+        }
+    }
+
+    /// Return `true` if `uri` matches `self_handle` or any configured `self_aliases`
+    /// (case-insensitively).
+    pub fn is_self_handle(&self, uri: &str) -> bool {
+        let u = uri.trim();
+        if u.is_empty() {
+            return false;
+        }
+        u.eq_ignore_ascii_case(self.self_handle.trim())
+            || self
+                .self_aliases
+                .iter()
+                .any(|a| u.eq_ignore_ascii_case(a.trim()))
+    }
+
+    /// Build the deduplicated `id-query` URI list for an outbound send:
+    /// `recipients` plus `self_handle` and all `self_aliases`.
+    pub fn build_send_query_uris(&self, recipients: &[String]) -> Vec<String> {
+        let mut uris = Vec::with_capacity(recipients.len() + 1 + self.self_aliases.len());
+        let mut push_unique = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if !uris
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
+                uris.push(trimmed.to_owned());
+            }
+        };
+        for r in recipients {
+            push_unique(r);
+        }
+        push_unique(&self.self_handle);
+        for a in &self.self_aliases {
+            push_unique(a);
+        }
+        uris
+    }
+
+    /// Override the peer-cache TTL before cached `id-query` device targets are
+    /// refreshed on demand when a signer is available.
+    pub fn set_peer_cache_ttl(&mut self, ttl: Duration) {
+        self.peer_cache_ttl = ttl;
+    }
+
+    /// Clear all cached `id-query` peer device targets.
+    pub fn clear_peer_cache(&mut self) {
+        self.peer_cache.clear();
+        self.peer_cache_ts.clear();
+    }
+
+    /// Evict a single peer device from `peer_cache` by push token.
+    pub fn evict_peer(&mut self, push_token: &[u8]) {
+        self.peer_cache.remove(push_token);
+        self.peer_cache_ts.remove(push_token);
     }
 
     /// Override the [`MmcsConfig`] used when automatically fetching oversized
@@ -2898,14 +3082,22 @@ impl Messenger {
         self.id_query_url = url.into();
     }
 
-    /// Reconnect the underlying APNs courier via `lifecycle`. Returns `true`
+    /// Reconnect the underlying APNs courier via `lifecycle`, preserving all
+    /// subscribed topics (`enabled_topics` + `DEFAULT_APNS_TOPICS`). Returns `true`
     /// when Apple rotated the push token (requiring IDS re-registration).
     pub fn reconnect(&mut self, lifecycle: &mut CourierLifecycle) -> Result<bool> {
-        let prev_token = lifecycle.token().map(<[u8]>::to_vec);
-        let new_courier = lifecycle.connect()?;
-        let changed = prev_token.as_deref() != lifecycle.token();
+        let old_tok = self.courier.token().to_vec();
+        let mut required: Vec<String> = self.courier.enabled_topics().to_vec();
+        for t in DEFAULT_APNS_TOPICS {
+            if !required.iter().any(|existing| existing == t) {
+                required.push((*t).to_owned());
+            }
+        }
+        lifecycle.ensure_topics(&required);
+        let (new_courier, changed) = lifecycle.connect_tracking_rotation()?;
+        let rotated = changed || (!old_tok.is_empty() && old_tok.as_slice() != new_courier.token());
         self.courier = new_courier;
-        Ok(changed)
+        Ok(rotated)
     }
 
     /// Send a `c = 160` storage flush ack on `com.apple.madrid`.
@@ -3013,6 +3205,13 @@ impl Messenger {
             let Some(pkt) = self.courier.read_packet_timeout(rem)? else {
                 break;
             };
+            if pkt.command == CMD_KEEPALIVE {
+                self.courier.send_keepalive_ack()?;
+                continue;
+            }
+            if pkt.command == CMD_NO_STORAGE {
+                continue;
+            }
             if let Some((_ack_id, status)) = pkt.as_ack() {
                 if status != 0 {
                     return Err(IMessageError::Apns(format!(
@@ -3048,8 +3247,10 @@ impl Messenger {
                 body.to_vec()
             };
             let targets = parse_id_query_response(&raw)?;
+            let now = Instant::now();
             for t in &targets {
                 self.peer_cache.insert(t.push_token.clone(), t.clone());
+                self.peer_cache_ts.insert(t.push_token.clone(), now);
             }
             return Ok(targets);
         }
@@ -3097,35 +3298,50 @@ impl Messenger {
         )
     }
 
-    /// Send an [`IMMessage`] and automatically handle Apple `c = 255` `status = 5032`
-    /// (stale peer key / session token) by re-querying `id-query` and retrying once.
-    ///
-    /// Waits until all sent protocol envelopes have received matching `c = 255`
-    /// confirmations with `status == 0` (so a healthy envelope cannot mask a
-    /// `5032` rejection on a sibling protocol envelope), while queuing unrelated
-    /// APNs notifications onto `self.pending_notifications` so no live messages
-    /// or receipts are dropped.
-    pub fn send_with_5032_retry(
-        &mut self,
-        msg: &IMMessage,
+    /// Validate discovered `targets` before sealing an outbound `c = 100` send,
+    /// returning `(peer_devices_count, self_devices_count)` or an actionable error
+    /// when a remote recipient has 0 registered iMessage devices.
+    fn classify_send_targets(
+        &self,
         recipients: &[String],
-        signer: &IdSigningKey<'_>,
-        wait: Duration,
-    ) -> Result<String> {
-        let mut uris = recipients.to_vec();
-        if !uris.contains(&self.self_handle) {
-            uris.push(self.self_handle.clone());
+        targets: &[DeviceTarget],
+    ) -> Result<(usize, usize)> {
+        let deduped = deduplicate_targets(targets, self.courier.token());
+        let mut peer_count = 0usize;
+        let mut self_count = 0usize;
+        for t in &deduped {
+            if self.is_self_handle(&t.participant) {
+                self_count += 1;
+            } else {
+                peer_count += 1;
+            }
         }
-        let targets = self.query_devices(&uris, signer)?;
-        let sent_envelopes = self.send_message_to_devices_detailed(msg, &targets)?;
-        let guid = msg.id.clone();
-        if sent_envelopes.is_empty() {
-            return Ok(guid);
+        let has_remote_recipient = recipients.iter().any(|r| !self.is_self_handle(r));
+        if has_remote_recipient && peer_count == 0 {
+            return Err(IMessageError::Protocol(
+                "cannot send iMessage: no registered iMessage devices found for recipient(s) \
+                 (contact may be SMS-only; pair iPhone Text Message Forwarding for SMS)"
+                    .into(),
+            ));
         }
+        if deduped.is_empty() {
+            return Err(IMessageError::Protocol(
+                "cannot send iMessage: no remote peer or sibling self devices returned by id-query"
+                    .into(),
+            ));
+        }
+        Ok((peer_count, self_count))
+    }
 
+    fn wait_for_c255_confirmations(
+        &mut self,
+        guid: &str,
+        envelopes: &[SentEnvelope],
+        wait: Duration,
+    ) -> Result<Confirm5032Tracker> {
         let madrid_hash = topic_sha1(TOPIC_MADRID);
         let deadline = Instant::now() + wait;
-        let mut tracker = Confirm5032Tracker::new(&guid, &sent_envelopes);
+        let mut tracker = Confirm5032Tracker::new(guid, envelopes);
 
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -3137,7 +3353,7 @@ impl Messenger {
                 Ok(None) => break,
                 Err(e) => {
                     // The outbound c=100 message has already been written and flushed to
-                    // Apple's courier. Returning Ok(guid) keeps the delivered message in
+                    // Apple's courier. Returning the tracker keeps the delivered message in
                     // local storage while the poisoned courier forces the caller to reconnect.
                     log::warn!(
                         "APNs read failed while awaiting c=255 confirmation after send (guid={guid}): {e}; keeping sent message"
@@ -3145,6 +3361,13 @@ impl Messenger {
                     break;
                 }
             };
+            if pkt.command == CMD_KEEPALIVE {
+                let _ = self.courier.send_keepalive_ack();
+                continue;
+            }
+            if pkt.command == CMD_NO_STORAGE {
+                continue;
+            }
             if let Some((_ack_id, status)) = pkt.as_ack() {
                 if status != 0 {
                     return Err(IMessageError::Apns(format!(
@@ -3185,10 +3408,9 @@ impl Messenger {
                                         .and_then(|v| u64::try_from(v).ok())
                                 });
                             match tracker.observe(confirm_uuid.as_deref(), status, req_i) {
-                                Confirm5032Action::AllOk => return Ok(guid),
-                                Confirm5032Action::Done | Confirm5032Action::DoneNeedsRetry => {
-                                    break;
-                                }
+                                Confirm5032Action::AllOk
+                                | Confirm5032Action::Done
+                                | Confirm5032Action::DoneNeedsRetry => break,
                                 Confirm5032Action::KeepWaiting => continue,
                                 Confirm5032Action::QueueAndKeepWaiting => {
                                     self.pending_notifications.push_back(notif);
@@ -3206,23 +3428,168 @@ impl Messenger {
             }
             self.pending_notifications.push_back(notif);
         }
+        Ok(tracker)
+    }
+
+    /// Send an [`IMMessage`] and automatically handle Apple `c = 255` stale-token
+    /// rejections (`5032`, `5040`, `5041`, `5006`) by re-querying `id-query` and
+    /// retrying once, returning a structured [`SendDeliveryReport`].
+    ///
+    /// Includes `self_handle` and all configured `self_aliases` in `id-query` so
+    /// sibling iPhones/iPads/Macs reliably receive self-reflections, and returns
+    /// an explicit error if 0 remote devices exist for a remote recipient or if
+    /// Apple rejects every sent envelope with a non-zero `c = 255` status.
+    pub fn send_with_5032_retry_report(
+        &mut self,
+        msg: &IMMessage,
+        recipients: &[String],
+        signer: &IdSigningKey<'_>,
+        wait: Duration,
+    ) -> Result<SendDeliveryReport> {
+        let uris = self.build_send_query_uris(recipients);
+        let targets = self.query_devices(&uris, signer)?;
+        let (peer_devices_sent, self_devices_sent) =
+            self.classify_send_targets(recipients, &targets)?;
+        let sent_envelopes = self.send_message_to_devices_detailed(msg, &targets)?;
+        let guid = msg.id.clone();
+        if sent_envelopes.is_empty() {
+            return Err(IMessageError::Protocol(format!(
+                "cannot send iMessage (guid={guid}): all discovered devices were filtered out \
+                 by minimum encryption policy ({:?})",
+                self.min_encryption
+            )));
+        }
+        let protocols_used: Vec<&'static str> = sent_envelopes.iter().map(|e| e.proto).collect();
+        let envelopes_sent = sent_envelopes.len();
+
+        let tracker = self.wait_for_c255_confirmations(&guid, &sent_envelopes, wait)?;
+        let mut confirmed_ok = tracker.ok_count;
+        let mut retried_stale_tokens = false;
 
         if tracker.needs_retry {
+            retried_stale_tokens = true;
             let refreshed = self.query_devices(&uris, signer)?;
             for t in &targets {
                 if !refreshed.iter().any(|r| r.push_token == t.push_token) {
                     self.tetra_sessions.remove(&t.push_token);
+                    self.ec_send_counters.remove(&t.push_token);
+                    self.evict_peer(&t.push_token);
                 }
             }
             let retry_targets = select_5032_retry_targets(&targets, &refreshed, &tracker);
             for t in &retry_targets {
                 self.tetra_sessions.remove(&t.push_token);
+                self.ec_send_counters.remove(&t.push_token);
             }
             if !retry_targets.is_empty() {
-                self.send_message_to_devices(msg, &retry_targets)?;
+                let retry_envelopes =
+                    self.send_message_to_devices_detailed(msg, &retry_targets)?;
+                if !retry_envelopes.is_empty() {
+                    let retry_wait = wait.min(Duration::from_secs(5));
+                    let retry_tracker =
+                        self.wait_for_c255_confirmations(&guid, &retry_envelopes, retry_wait)?;
+                    confirmed_ok += retry_tracker.ok_count;
+                    if confirmed_ok == 0
+                        && retry_tracker.failed_5032_count + retry_tracker.other_err_count
+                            >= retry_envelopes.len()
+                    {
+                        return Err(IMessageError::Protocol(format!(
+                            "iMessage delivery rejected by Apple after key refresh retry \
+                             (c=255 status={}, guid={guid})",
+                            retry_tracker
+                                .last_error_status
+                                .or(tracker.last_error_status)
+                                .unwrap_or(-1)
+                        )));
+                    }
+                }
+            } else if confirmed_ok == 0 {
+                return Err(IMessageError::Protocol(format!(
+                    "iMessage delivery failed: no active devices remained after stale-token refresh \
+                     (c=255 status={}, guid={guid})",
+                    tracker.last_error_status.unwrap_or(5032)
+                )));
             }
+        } else if confirmed_ok == 0 && tracker.other_err_count >= tracker.sent_envelopes {
+            return Err(IMessageError::Protocol(format!(
+                "iMessage delivery rejected by Apple (c=255 status={}, guid={guid})",
+                tracker.last_error_status.unwrap_or(-1)
+            )));
         }
-        Ok(guid)
+
+        Ok(SendDeliveryReport {
+            guid,
+            peer_devices_sent,
+            self_devices_sent,
+            envelopes_sent,
+            confirmed_ok,
+            retried_stale_tokens,
+            protocols_used,
+        })
+    }
+
+    /// Return `true` when an incoming Madrid `c = 120` error indicates a peer
+    /// PQ3/Tetra or classical NGM-EC decryption failure that should evict cached
+    /// keys and retry to that specific peer device.
+    pub fn is_decryption_nack(status: Option<i64>, error: Option<&str>) -> bool {
+        status == Some(200)
+            || error.is_some_and(|e| {
+                e.contains("Tetra") || e.contains("messageprotection") || e.starts_with("ec-")
+            })
+    }
+
+    /// Recover from a `c = 120` decryption failure reported by a single peer device
+    /// (`peer_token` under `peer_uri`): evicts stale ratchet/counter/key state for
+    /// that device only, refreshes `id-query` for `peer_uri`, and resends `msg`
+    /// exclusively to that refreshed device (never re-sealing healthy sibling devices).
+    ///
+    /// Returns `Ok(true)` if the message was resent to the refreshed device, or
+    /// `Ok(false)` if that device token is no longer registered on IDS.
+    pub fn retry_message_for_device(
+        &mut self,
+        msg: &IMMessage,
+        peer_uri: &str,
+        peer_token: &[u8],
+        signer: &IdSigningKey<'_>,
+    ) -> Result<bool> {
+        if peer_token.is_empty() || peer_token == self.courier.token() {
+            return Ok(false);
+        }
+        self.tetra_sessions.remove(peer_token);
+        self.ec_send_counters.remove(peer_token);
+        self.evict_peer(peer_token);
+
+        let refreshed = self.query_devices(&[peer_uri.to_owned()], signer)?;
+        let matching: Vec<DeviceTarget> = refreshed
+            .into_iter()
+            .filter(|t| t.push_token.as_slice() == peer_token)
+            .collect();
+        if matching.is_empty() {
+            return Ok(false);
+        }
+        let sent = self.send_message_to_devices_detailed(msg, &matching)?;
+        Ok(!sent.is_empty())
+    }
+
+    /// Send an [`IMMessage`] and automatically handle Apple `c = 255` `status = 5032`
+    /// (and `5040`/`5041`/`5006` stale peer key / session token) by re-querying
+    /// `id-query` and retrying once.
+    ///
+    /// Waits until all sent protocol envelopes have received matching `c = 255`
+    /// confirmations with `status == 0` (so a healthy envelope cannot mask a
+    /// `5032` rejection on a sibling protocol envelope), while queuing unrelated
+    /// APNs notifications onto `self.pending_notifications` so no live messages
+    /// or receipts are dropped.
+    pub fn send_with_5032_retry(
+        &mut self,
+        msg: &IMMessage,
+        recipients: &[String],
+        signer: &IdSigningKey<'_>,
+        wait: Duration,
+    ) -> Result<String> {
+        Ok(self
+            .send_with_5032_retry_report(msg, recipients, signer, wait)?
+            .guid)
     }
 
     /// Send a rich URL preview balloon (`c = 100`, `LPLinkMetadata`).
@@ -3418,6 +3785,13 @@ impl Messenger {
             let Some(pkt) = self.courier.read_packet_timeout(rem)? else {
                 break;
             };
+            if pkt.command == CMD_KEEPALIVE {
+                self.courier.send_keepalive_ack()?;
+                continue;
+            }
+            if pkt.command == CMD_NO_STORAGE {
+                continue;
+            }
             if let Some((_ack_id, status)) = pkt.as_ack() {
                 if status != 0 {
                     return Err(IMessageError::Apns(format!(
@@ -4112,8 +4486,10 @@ impl Messenger {
         known_peers: &HashMap<Vec<u8>, DeviceTarget>,
         signer: Option<&IdSigningKey<'_>>,
     ) -> Result<Vec<ReceivedEvent>> {
+        let now = Instant::now();
         for (tok, dev) in known_peers {
             self.peer_cache.insert(tok.clone(), dev.clone());
+            self.peer_cache_ts.insert(tok.clone(), now);
         }
 
         let madrid_hash = topic_sha1(TOPIC_MADRID);
@@ -4142,14 +4518,46 @@ impl Messenger {
             if rem.is_zero() {
                 break;
             }
-            let Some(pkt) = self.courier.read_packet_timeout(rem)? else {
-                break;
+            let pkt = match self.courier.read_packet_timeout(rem) {
+                Ok(Some(pkt)) => pkt,
+                Ok(None) => break,
+                Err(e) => {
+                    if !events.is_empty() {
+                        log::warn!(
+                            "APNs read failed after decoding {} event(s); returning decoded batch before reconnect: {e}",
+                            events.len()
+                        );
+                        break;
+                    }
+                    return Err(e);
+                }
             };
+            if pkt.command == CMD_KEEPALIVE {
+                if let Err(e) = self.courier.send_keepalive_ack() {
+                    if !events.is_empty() {
+                        log::warn!(
+                            "APNs keepalive ack failed after decoding {} event(s); returning decoded batch before reconnect: {e}",
+                            events.len()
+                        );
+                        break;
+                    }
+                    return Err(e);
+                }
+                continue;
+            }
+            if pkt.command == CMD_NO_STORAGE {
+                continue;
+            }
             if let Some((_ack_id, status)) = pkt.as_ack() {
                 if status != 0 {
-                    return Err(IMessageError::Apns(format!(
+                    let err = IMessageError::Apns(format!(
                         "APNs rejected outbound packet with ack status {status}"
-                    )));
+                    ));
+                    if !events.is_empty() {
+                        log::warn!("{err}; returning {} decoded event(s) first", events.len());
+                        break;
+                    }
+                    return Err(err);
                 }
                 continue;
             }
@@ -4157,7 +4565,9 @@ impl Messenger {
                 continue;
             };
             // Immediately acknowledge every 0x0A notification to prevent redelivery/disconnect.
-            let _ = self.courier.send_ack(&notif.message_id, 0);
+            if let Err(e) = self.courier.send_ack(&notif.message_id, 0) {
+                log::warn!("APNs 0x0B ack write failed (courier poisoned for reconnect): {e}");
+            }
 
             if let Some(ev) = self.dispatch_notification(
                 &notif,
@@ -4382,10 +4792,7 @@ impl Messenger {
             HashMap::new();
         let mut staged_ec_counters: HashMap<Vec<u8>, u32> = HashMap::new();
 
-        for target in targets {
-            if target.push_token == own_token {
-                continue;
-            }
+        for target in deduplicate_targets(targets, &own_token) {
             let Some(inner_payload) = per_target_payload(target)? else {
                 continue;
             };
@@ -4405,7 +4812,9 @@ impl Messenger {
                 ("t".into(), BValue::data(&target.push_token)),
                 ("tP".into(), BValue::str(&target.participant)),
             ];
-            if request_delivery_receipt {
+            // Request delivery receipts only from remote peer devices, never own sibling
+            // devices (self-reflections on iPhone/iPad/Mac omit `D`).
+            if request_delivery_receipt && !self.is_self_handle(&target.participant) {
                 item.push(("D".into(), BValue::Bool(true)));
             }
             if proto != "pair" {
@@ -4467,6 +4876,7 @@ impl Messenger {
             }
             sent.push(SentEnvelope {
                 req_i,
+                proto,
                 tokens: tokens_by_proto.remove(proto).unwrap_or_default(),
             });
         }
@@ -4844,16 +5254,11 @@ impl Messenger {
                 // decryption failure (e.g. status=200 TetraAKE-0 missingRegisteredKeysHash
                 // or ec-com.apple.messageprotection-401/802) so the next send refreshes keys
                 // and re-initiates cleanly.
-                if status == Some(200)
-                    || error.as_deref().is_some_and(|e| {
-                        e.contains("Tetra")
-                            || e.contains("messageprotection")
-                            || e.starts_with("ec-")
-                    })
-                {
+                if Self::is_decryption_nack(status, error.as_deref()) {
                     if let Some(tok) = &sender_token {
                         self.tetra_sessions.remove(tok);
                         self.peer_cache.remove(tok);
+                        self.peer_cache_ts.remove(tok);
                         self.ec_send_counters.remove(tok);
                     }
                 }
@@ -4870,6 +5275,7 @@ impl Messenger {
                 // and NGM-EC counter/replay state.
                 if let Some(tok) = &sender_token {
                     self.peer_cache.remove(tok);
+                    self.peer_cache_ts.remove(tok);
                     self.tetra_sessions.remove(tok);
                     self.ec_send_counters.remove(tok);
                     self.ec_recv_windows.remove(tok);
@@ -5153,9 +5559,17 @@ impl Messenger {
         sender_token: Option<&[u8]>,
         signer: Option<&IdSigningKey<'_>>,
     ) -> (Option<DeviceTarget>, bool) {
+        let mut stale_cached = None;
         if let Some(tok) = sender_token {
             if let Some(cached) = self.peer_cache.get(tok) {
-                return (Some(cached.clone()), true);
+                let expired = self
+                    .peer_cache_ts
+                    .get(tok)
+                    .is_some_and(|ts| ts.elapsed() >= self.peer_cache_ttl);
+                if !expired || signer.is_none() {
+                    return (Some(cached.clone()), true);
+                }
+                stale_cached = Some(cached.clone());
             }
         }
         if let (Some(uri), Some(sig)) = (sender_uri, signer) {
@@ -5168,6 +5582,9 @@ impl Messenger {
                     return (targets.into_iter().next(), false);
                 }
             }
+        }
+        if let Some(fallback) = stale_cached {
+            return (Some(fallback), true);
         }
         (None, false)
     }
@@ -5183,6 +5600,7 @@ impl Messenger {
         };
         if let Some(tok) = sender_token {
             self.peer_cache.remove(tok);
+            self.peer_cache_ts.remove(tok);
         }
         let targets = self.query_devices(&[uri.to_owned()], sig).ok()?;
         if let Some(tok) = sender_token {
@@ -5613,9 +6031,8 @@ pub fn build_receipt_envelope(
         )));
     }
     let uuid_bytes = parse_uuid_bytes(guid)?;
-    let dtl: Vec<BValue> = targets
-        .iter()
-        .filter(|t| t.push_token.as_slice() != self_token)
+    let dtl: Vec<BValue> = deduplicate_targets(targets, self_token)
+        .into_iter()
         .map(|t| {
             BValue::Dict(vec![
                 ("sT".into(), BValue::data(&t.session_token)),
@@ -7297,10 +7714,12 @@ mod tests {
         let envelopes = vec![
             SentEnvelope {
                 req_i: 1001,
+                proto: "pair-tetra",
                 tokens: vec![tetra_tok.clone()],
             },
             SentEnvelope {
                 req_i: 1002,
+                proto: "pair-ec",
                 tokens: vec![ec_tok.clone()],
             },
         ];
@@ -8519,5 +8938,333 @@ mod tests {
             target_changed_from_prev(&old_map, &ec_target_rotated),
             "NGM-EC prekey rotation must trigger 5032 target refresh"
         );
+    }
+
+    #[test]
+    fn self_aliases_dedup_reflection_and_delivery_receipt_flag() {
+        let local_id = IdsMessageIdentity::generate().unwrap();
+        let local_ngm = NgmIdentity::generate().unwrap();
+        let local_tok = vec![0x01; 32];
+
+        let iphone_id = IdsMessageIdentity::generate().unwrap();
+        let iphone_ngm = NgmIdentity::generate().unwrap();
+        let iphone_tok = vec![0x11; 32];
+        let iphone_pub = iphone_ngm.device_public_compact();
+        let iphone_bundle = crate::tetra::bundle_for(&iphone_ngm, &iphone_pub).unwrap();
+
+        let bob_id = IdsMessageIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let bob_tok = vec![0x22; 32];
+        let bob_pub = bob_ngm.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob_ngm, &bob_pub).unwrap();
+
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(local_tok),
+            local_id,
+            "mailto:me@example.com".into(),
+        );
+        messenger.set_ngm(local_ngm);
+        messenger.set_self_aliases(vec![
+            "tel:+15551234567".into(),
+            "MAILTO:ME@EXAMPLE.COM".into(),
+            "tel:+15551234567".into(),
+            "  ".into(),
+        ]);
+        messenger.add_self_alias("mailto:alt@example.com");
+        assert_eq!(
+            messenger.self_aliases(),
+            &["tel:+15551234567", "mailto:alt@example.com"]
+        );
+        assert!(messenger.is_self_handle("mailto:ME@example.com"));
+        assert!(messenger.is_self_handle("tel:+15551234567"));
+        assert!(!messenger.is_self_handle("mailto:bob@example.com"));
+
+        // Query URIs must include recipient + self_handle + self_aliases without duplicates.
+        let uris = messenger.build_send_query_uris(&[
+            "mailto:bob@example.com".into(),
+            "tel:+15551234567".into(),
+        ]);
+        assert_eq!(
+            uris,
+            vec![
+                "mailto:bob@example.com",
+                "tel:+15551234567",
+                "mailto:me@example.com",
+                "mailto:alt@example.com",
+            ]
+        );
+
+        // Same physical iPhone returned twice (once under mailto: without Tetra, once under
+        // tel: with Tetra) MUST deduplicate to a single Tetra dtl entry and omit `D`!
+        let iphone_legacy = DeviceTarget {
+            participant: "mailto:me@example.com".into(),
+            push_token: iphone_tok.clone(),
+            session_token: vec![0xAA; 16],
+            identity: iphone_id.public_identity(),
+            ngm: None,
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let iphone_tetra = DeviceTarget {
+            participant: "tel:+15551234567".into(),
+            push_token: iphone_tok.clone(),
+            session_token: vec![0xAA; 16],
+            identity: iphone_id.public_identity(),
+            ngm: None,
+            tetra: Some(iphone_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let bob_target = DeviceTarget {
+            participant: "mailto:bob@example.com".into(),
+            push_token: bob_tok.clone(),
+            session_token: vec![0xBB; 16],
+            identity: bob_id.public_identity(),
+            ngm: None,
+            tetra: Some(bob_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+
+        let msg = IMMessage::new_text(
+            "visible on both bob and my iphone",
+            vec!["mailto:bob@example.com".into(), "mailto:me@example.com".into()],
+            "mailto:me@example.com".into(),
+        );
+        let all_targets = vec![iphone_legacy, iphone_tetra, bob_target];
+        let (_guid, env_count) = messenger
+            .send_message_to_devices_counted(&msg, &all_targets)
+            .unwrap();
+        assert_eq!(
+            env_count, 1,
+            "deduped iPhone (upgraded to Tetra) + Bob (Tetra) must share one pair-tetra envelope"
+        );
+        let sent = messenger.courier.take_captured_messages();
+        assert_eq!(sent.len(), 1);
+        let root = plist::from_bytes::<plist::Value>(&sent[0].1)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let dtl = root["dtl"].as_array().unwrap();
+        assert_eq!(dtl.len(), 2, "duplicate iPhone push_token must be sealed only once");
+
+        let mut saw_iphone = false;
+        let mut saw_bob = false;
+        for item in dtl {
+            let d = item.as_dictionary().unwrap();
+            let tok = d["t"].as_data().unwrap();
+            if tok == iphone_tok.as_slice() {
+                saw_iphone = true;
+                assert!(
+                    !d.contains_key("D"),
+                    "own sibling iPhone reflection must NOT request delivery receipt D"
+                );
+            } else if tok == bob_tok.as_slice() {
+                saw_bob = true;
+                assert_eq!(
+                    d.get("D").and_then(plist::Value::as_boolean),
+                    Some(true),
+                    "remote peer target must request delivery receipt D=true"
+                );
+            }
+        }
+        assert!(saw_iphone && saw_bob);
+
+        // Receipt envelope must also deduplicate duplicate push_tokens.
+        let receipt_env = build_receipt_envelope(
+            RECEIPT_READ,
+            &msg.id,
+            "mailto:me@example.com",
+            &[0x01; 32],
+            &all_targets,
+            1234,
+        )
+        .unwrap()
+        .expect("receipt envelope built");
+        let r_root = plist::from_bytes::<plist::Value>(&receipt_env)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            r_root["dtl"].as_array().unwrap().len(),
+            2,
+            "receipt dtl must deduplicate same physical device across aliases"
+        );
+    }
+
+    #[test]
+    fn classify_send_targets_rejects_zero_peer_remote_and_allows_note_to_self() {
+        let id = IdsMessageIdentity::generate().unwrap();
+        let own_tok = vec![0x01; 32];
+        let iphone_tok = vec![0x11; 32];
+        let peer_tok = vec![0x22; 32];
+
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(own_tok.clone()),
+            id.clone(),
+            "mailto:me@example.com".into(),
+        );
+        messenger.set_self_aliases(vec!["tel:+15551234567".into()]);
+
+        let mk_target = |uri: &str, tok: Vec<u8>| DeviceTarget {
+            participant: uri.into(),
+            push_token: tok,
+            session_token: vec![0x33; 16],
+            identity: id.public_identity(),
+            ngm: None,
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+
+        let self_only_targets = vec![
+            mk_target("mailto:me@example.com", own_tok.clone()),
+            mk_target("tel:+15551234567", iphone_tok.clone()),
+        ];
+
+        // Remote SMS-only contact: only own sibling iPhone returned -> MUST fail clearly!
+        let err = messenger
+            .classify_send_targets(&["tel:+14155550199".into()], &self_only_targets)
+            .expect_err("0 remote peer devices for remote recipient must error");
+        assert!(
+            err.to_string().contains("no registered iMessage devices"),
+            "unexpected error: {err}"
+        );
+
+        // Note-to-Self (recipient is own alias) with sibling iPhone -> allowed!
+        let (peers, selves) = messenger
+            .classify_send_targets(&["tel:+15551234567".into()], &self_only_targets)
+            .expect("Note-to-Self with sibling iPhone must succeed");
+        assert_eq!((peers, selves), (0, 1));
+
+        // Note-to-Self with ONLY own current device -> errors cleanly.
+        assert!(messenger
+            .classify_send_targets(
+                &["mailto:me@example.com".into()],
+                &[mk_target("mailto:me@example.com", own_tok.clone())],
+            )
+            .is_err());
+
+        // Normal remote send with both peer + sibling iPhone -> (1, 1).
+        let mixed = vec![
+            mk_target("mailto:peer@example.com", peer_tok),
+            mk_target("tel:+15551234567", iphone_tok),
+        ];
+        assert_eq!(
+            messenger
+                .classify_send_targets(&["mailto:peer@example.com".into()], &mixed)
+                .unwrap(),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn confirm_5032_tracker_handles_5040_5041_5006_and_fatal_status() {
+        let guid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let env = vec![SentEnvelope {
+            req_i: 55,
+            proto: "pair-tetra",
+            tokens: vec![vec![0xAA; 32]],
+        }];
+
+        for retryable in [5032, 5040, 5041, 5006] {
+            let mut tr = Confirm5032Tracker::new(guid, &env);
+            assert_eq!(
+                tr.observe(Some(guid), retryable, Some(55)),
+                Confirm5032Action::DoneNeedsRetry,
+                "status {retryable} must trigger stale-token refresh retry"
+            );
+            assert!(tr.needs_retry);
+            assert_eq!(tr.last_error_status, Some(retryable));
+        }
+
+        // Non-retryable Apple error (e.g. 6005) records fatal status and stops.
+        let mut fatal = Confirm5032Tracker::new(guid, &env);
+        assert_eq!(
+            fatal.observe(Some(guid), 6005, Some(55)),
+            Confirm5032Action::QueueAndStop
+        );
+        assert!(!fatal.needs_retry);
+        assert_eq!(fatal.other_err_count, 1);
+        assert_eq!(fatal.last_error_status, Some(6005));
+    }
+
+    #[test]
+    fn peer_cache_ttl_eviction_and_decryption_nack_detection() {
+        assert!(Messenger::is_decryption_nack(Some(200), None));
+        assert!(Messenger::is_decryption_nack(
+            None,
+            Some("TetraAKE-0 missingRegisteredKeysHash")
+        ));
+        assert!(Messenger::is_decryption_nack(
+            None,
+            Some("ec-com.apple.messageprotection-401")
+        ));
+        assert!(!Messenger::is_decryption_nack(Some(500), Some("unrelated")));
+
+        let id = IdsMessageIdentity::generate().unwrap();
+        let tok = vec![0x77; 32];
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(vec![0x01; 32]),
+            id.clone(),
+            "mailto:me@example.com".into(),
+        );
+        let dev = DeviceTarget {
+            participant: "mailto:peer@example.com".into(),
+            push_token: tok.clone(),
+            session_token: vec![1, 2, 3],
+            identity: id.public_identity(),
+            ngm: None,
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        messenger.peer_cache.insert(tok.clone(), dev);
+        messenger.peer_cache_ts.insert(tok.clone(), Instant::now());
+        messenger.set_peer_cache_ttl(Duration::from_secs(60));
+        // Without signer, cached entry is still returned even if TTL=0.
+        messenger.set_peer_cache_ttl(Duration::ZERO);
+        assert!(messenger
+            .resolve_peer_with_source(Some("mailto:peer@example.com"), Some(&tok), None)
+            .0
+            .is_some());
+        messenger.evict_peer(&tok);
+        assert!(!messenger.peer_cache.contains_key(&tok));
+        assert!(!messenger.peer_cache_ts.contains_key(&tok));
+    }
+
+    #[test]
+    fn poll_messages_preserves_decoded_events_when_socket_poisons_mid_batch() {
+        let id = IdsMessageIdentity::generate().unwrap();
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(vec![0x01; 32]),
+            id,
+            "mailto:me@example.com".into(),
+        );
+        let guid = "12345678-1234-4123-8123-123456789ABC";
+        let receipt = write_bplist(&BValue::Dict(vec![
+            ("c".into(), BValue::UInt(101)),
+            ("U".into(), BValue::data(&parse_uuid_bytes(guid).unwrap())),
+            ("sP".into(), BValue::str("mailto:peer@example.com")),
+        ]));
+        messenger.pending_notifications.push_back(ApnsNotification {
+            topic_hash: topic_sha1(TOPIC_MADRID),
+            message_id: vec![0, 0, 0, 7],
+            payload: receipt,
+            token: vec![],
+        });
+        // Non-zero timeout forces read_packet_timeout on the closed dummy socket AFTER
+        // pending_notifications has already decoded the Delivered event!
+        let evs = messenger
+            .poll_messages_with_signer(Duration::from_millis(50), &HashMap::new(), None)
+            .expect("already-decoded events must be returned instead of dropped on socket error");
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(&evs[0], ReceivedEvent::Delivered { uuid: Some(u), .. } if u == guid));
+        // Now that the courier is poisoned and no events remain, the next poll surfaces Err.
+        assert!(messenger.courier.is_poisoned());
+        assert!(messenger
+            .poll_messages_with_signer(Duration::from_millis(50), &HashMap::new(), None)
+            .is_err());
     }
 }
