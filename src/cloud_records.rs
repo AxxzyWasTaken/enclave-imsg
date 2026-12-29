@@ -802,7 +802,7 @@ fn combined_record_fields(rec: &DecryptedRecord) -> Vec<(String, Vec<u8>)> {
 
 /// Returns `true` when `s` looks like an opaque CloudKit hex record identifier
 /// (16+ raw hexadecimal characters with no handle URI prefix, `@`, `+`, or `-`).
-fn is_opaque_hex_record_id(s: &str) -> bool {
+pub fn is_opaque_hex_record_id(s: &str) -> bool {
     let t = s.trim();
     t.len() >= 16 && t.bytes().all(|b| b.is_ascii_hexdigit())
 }

@@ -333,13 +333,32 @@ impl LocalStore {
     /// Insert or update a message, controlling whether new incoming messages
     /// increment `unread_count` (`false` for historical CloudKit imports).
     pub fn upsert_message_with_options(&mut self, msg: StoredMessage, mark_unread: bool) -> bool {
-        let guid = msg.guid.to_uppercase();
-        let prev_chat_id = self.data.messages.get(&guid).map(|m| m.chat_id.clone());
+        self.upsert_message_internal(msg, mark_unread, false)
+    }
+
+    fn upsert_message_internal(
+        &mut self,
+        mut stored: StoredMessage,
+        mark_unread: bool,
+        incoming_is_cloud: bool,
+    ) -> bool {
+        let guid = stored.guid.to_uppercase();
+        stored.guid = guid.clone();
+        let prev_chat_id = if let Some(existing) = self.data.messages.get(&guid) {
+            let old_cid = existing.chat_id.clone();
+            merge_stored_message_metadata(existing, &mut stored, incoming_is_cloud);
+            Some(old_cid)
+        } else {
+            None
+        };
+        if stored.unsent {
+            stored.text = None;
+        }
         let is_new = prev_chat_id.is_none();
-        let chat_id = msg.chat_id.clone();
-        let ts = msg.timestamp_ns;
-        let is_from_me = msg.is_from_me;
-        let sender = msg.sender.clone();
+        let chat_id = stored.chat_id.clone();
+        let ts = stored.timestamp_ns;
+        let is_from_me = stored.is_from_me;
+        let sender = stored.sender.clone();
 
         let conv = self
             .data
@@ -367,8 +386,6 @@ impl LocalStore {
         if mark_unread && is_new && !is_from_me {
             conv.unread_count = conv.unread_count.saturating_add(1);
         }
-        let mut stored = msg;
-        stored.guid = guid.clone();
         if let Some(pending) = self.data.pending_cloud_tapbacks.remove(&guid) {
             for r in pending {
                 push_reaction_dedup(&mut stored.reactions, r);
@@ -453,29 +470,32 @@ impl LocalStore {
                 }
                 true
             }
-            ReceivedEvent::Reaction { payload, meta } => {
-                let key = payload.target_guid.to_uppercase();
-                if let Some(m) = self.data.messages.get_mut(&key) {
-                    m.reactions.push(StoredReaction {
-                        sender: meta.sender.clone(),
-                        reaction_label: format!("{:?}", payload.reaction),
-                        part_index: payload.target_part.unwrap_or(0),
-                        removed: !payload.enable,
-                        timestamp_ns: meta.timestamp_ns,
-                    });
-                    return true;
-                }
-                false
-            }
+            ReceivedEvent::Reaction { payload, meta } => self.add_reaction(
+                &payload.target_guid,
+                StoredReaction {
+                    sender: meta.sender.clone(),
+                    reaction_label: format!("{:?}", payload.reaction),
+                    part_index: payload.target_part.unwrap_or(0),
+                    removed: !payload.enable,
+                    timestamp_ns: meta.timestamp_ns,
+                },
+            ),
             ReceivedEvent::Edit { payload, meta } => {
                 let key = payload.target_guid.to_uppercase();
                 if let Some(m) = self.data.messages.get_mut(&key) {
-                    m.text = Some(payload.new_text.clone());
-                    m.edits.push(StoredEdit {
-                        text: payload.new_text.clone(),
-                        part_index: payload.part_index,
-                        timestamp_ns: meta.timestamp_ns,
+                    if !m.unsent {
+                        m.text = Some(payload.new_text.clone());
+                    }
+                    let already = m.edits.iter().any(|e| {
+                        e.text == payload.new_text && e.part_index == payload.part_index
                     });
+                    if !already {
+                        m.edits.push(StoredEdit {
+                            text: payload.new_text.clone(),
+                            part_index: payload.part_index,
+                            timestamp_ns: meta.timestamp_ns,
+                        });
+                    }
                     return true;
                 }
                 false
@@ -1105,7 +1125,9 @@ impl LocalStore {
         let Some(m) = self.data.messages.get_mut(&key) else {
             return false;
         };
-        m.text = Some(new_text.to_string());
+        if !m.unsent {
+            m.text = Some(new_text.to_string());
+        }
         let already = m
             .edits
             .iter()
@@ -1131,96 +1153,12 @@ impl LocalStore {
         true
     }
 
-    /// Preserve existing reactions/edits/local attachment paths when re-upserting an
-    /// existing message during CloudKit or local archive import so downloaded files,
-    /// edit history, and tapbacks are never lost or duplicated.
-    pub fn merge_cloud_message(&mut self, mut msg: StoredMessage) -> bool {
-        let guid = msg.guid.to_uppercase();
-        if let Some(existing) = self.data.messages.get(&guid) {
-            msg.is_audio_message |= existing.is_audio_message;
-            for who in &existing.delivered_by {
-                if !msg.delivered_by.contains(who) {
-                    msg.delivered_by.push(who.clone());
-                }
-            }
-            for who in &existing.read_by {
-                if !msg.read_by.contains(who) {
-                    msg.read_by.push(who.clone());
-                }
-            }
-            for who in &existing.played_by {
-                if !msg.played_by.contains(who) {
-                    msg.played_by.push(who.clone());
-                }
-            }
-            if !existing.reactions.is_empty() {
-                let mut merged = existing.reactions.clone();
-                for r in msg.reactions {
-                    push_reaction_dedup(&mut merged, r);
-                }
-                msg.reactions = merged;
-            }
-            if !existing.edits.is_empty() {
-                let mut merged = existing.edits.clone();
-                for e in msg.edits {
-                    if !merged
-                        .iter()
-                        .any(|old| old.text == e.text && old.part_index == e.part_index)
-                    {
-                        merged.push(e);
-                    }
-                }
-                msg.edits = merged;
-            }
-            for att in &mut msg.attachments {
-                if let Some(old_att) = existing
-                    .attachments
-                    .iter()
-                    .find(|a| a.guid.eq_ignore_ascii_case(&att.guid))
-                {
-                    let mut merged = old_att.clone();
-                    upgrade_attachment_from_cloud(&mut merged, att);
-                    // When both old and incoming carry a cloud asset, prefer incoming refreshed fields.
-                    if old_att.has_cloud_asset == Some(true) && att.has_cloud_asset == Some(true) {
-                        if att.mmcs_url.is_some() && merged.mmcs_signature_hex.is_none() {
-                            merged.mmcs_url = att.mmcs_url.clone();
-                        }
-                        if att.filename.is_some() {
-                            merged.filename = att.filename.clone();
-                        }
-                        if att.mime_type.is_some() {
-                            merged.mime_type = att.mime_type.clone();
-                        }
-                        if att.uti.is_some() {
-                            merged.uti = att.uti.clone();
-                        }
-                        if att.size.is_some_and(|s| s > 0) {
-                            merged.size = att.size;
-                        }
-                    }
-                    if merged.local_path.is_none() {
-                        merged.local_path = att.local_path.clone();
-                    }
-                    if merged.mmcs_signature_hex.is_none() {
-                        merged.mmcs_signature_hex = att.mmcs_signature_hex.clone();
-                    }
-                    if merged.decryption_key_hex.is_none() {
-                        merged.decryption_key_hex = att.decryption_key_hex.clone();
-                    }
-                    *att = merged;
-                }
-            }
-            for old_att in &existing.attachments {
-                if !msg
-                    .attachments
-                    .iter()
-                    .any(|a| a.guid.eq_ignore_ascii_case(&old_att.guid))
-                {
-                    msg.attachments.push(old_att.clone());
-                }
-            }
-        }
-        self.upsert_message_with_options(msg, false)
+    /// Preserve existing reactions, edits, receipts, verification state, rich
+    /// metadata, unsent status, and local/cloud attachment descriptors when
+    /// merging a message during CloudKit or local archive import so live APNs
+    /// messages and history sync never duplicate or overwrite each other.
+    pub fn merge_cloud_message(&mut self, msg: StoredMessage) -> bool {
+        self.upsert_message_internal(msg, false, true)
     }
 
     /// Cache resolved IDS device targets for a set of participants.
@@ -1617,6 +1555,252 @@ fn ensure_dir_0700(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_blank_or_placeholder_text(text: &Option<String>) -> bool {
+    let Some(t) = text.as_deref() else {
+        return true;
+    };
+    let cleaned = t.replace('\u{fffc}', "");
+    cleaned.trim().is_empty()
+}
+
+fn is_missing_or_unknown_id(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("unknown")
+}
+
+fn attachments_match_for_dedup(existing: &StoredAttachment, incoming: &StoredAttachment) -> bool {
+    if !existing.guid.trim().is_empty()
+        && existing.guid.trim().eq_ignore_ascii_case(incoming.guid.trim())
+    {
+        return true;
+    }
+    // Live APNs attachments often use the filename as `guid`, while CloudKit
+    // `attachmentManateeZone` records use `at_<part>_<MSG_GUID>` with the same `filename`.
+    if let (Some(ef), Some(inf)) = (
+        existing.filename.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        incoming.filename.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if ef.eq_ignore_ascii_case(inf) {
+            let sizes_compatible = match (existing.size, incoming.size) {
+                (Some(a), Some(b)) if a > 0 && b > 0 => a == b,
+                _ => true,
+            };
+            if sizes_compatible {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn merge_attachment_pair(
+    old_att: &StoredAttachment,
+    incoming_att: &StoredAttachment,
+    incoming_is_cloud: bool,
+) -> StoredAttachment {
+    if incoming_is_cloud {
+        let mut merged = old_att.clone();
+        upgrade_attachment_from_cloud(&mut merged, incoming_att);
+        // When both old and incoming carry a cloud asset, prefer incoming refreshed fields.
+        if old_att.has_cloud_asset == Some(true) && incoming_att.has_cloud_asset == Some(true) {
+            if incoming_att.mmcs_url.is_some() && merged.mmcs_signature_hex.is_none() {
+                merged.mmcs_url = incoming_att.mmcs_url.clone();
+            }
+            if incoming_att.filename.is_some() {
+                merged.filename = incoming_att.filename.clone();
+            }
+            if incoming_att.mime_type.is_some() {
+                merged.mime_type = incoming_att.mime_type.clone();
+            }
+            if incoming_att.uti.is_some() {
+                merged.uti = incoming_att.uti.clone();
+            }
+            if incoming_att.size.is_some_and(|s| s > 0) {
+                merged.size = incoming_att.size;
+            }
+        }
+        if merged.local_path.is_none() {
+            merged.local_path = incoming_att.local_path.clone();
+        }
+        if merged.mmcs_signature_hex.is_none() {
+            merged.mmcs_signature_hex = incoming_att.mmcs_signature_hex.clone();
+        }
+        if merged.decryption_key_hex.is_none() {
+            merged.decryption_key_hex = incoming_att.decryption_key_hex.clone();
+        }
+        merged
+    } else {
+        // Incoming live APNs attachment merging onto an existing CloudKit or live entry:
+        // keep live MMCS keys/URLs while preserving cached local_path and cloud metadata.
+        let mut merged = incoming_att.clone();
+        if merged.local_path.is_none() {
+            merged.local_path = old_att.local_path.clone();
+        }
+        if merged.filename.is_none() {
+            merged.filename = old_att.filename.clone();
+        }
+        if merged.mime_type.is_none() {
+            merged.mime_type = old_att.mime_type.clone();
+        }
+        if merged.uti.is_none() {
+            merged.uti = old_att.uti.clone();
+        }
+        if merged.mmcs_url.is_none() {
+            merged.mmcs_url = old_att.mmcs_url.clone();
+        }
+        if merged.mmcs_owner.is_none() {
+            merged.mmcs_owner = old_att.mmcs_owner.clone();
+        }
+        if merged.mmcs_signature_hex.is_none() {
+            merged.mmcs_signature_hex = old_att.mmcs_signature_hex.clone();
+        }
+        if merged.decryption_key_hex.is_none() {
+            merged.decryption_key_hex = old_att.decryption_key_hex.clone();
+        }
+        if merged.size.is_none() || (merged.size == Some(0) && old_att.size.is_some_and(|s| s > 0))
+        {
+            merged.size = old_att.size;
+        }
+        if old_att.has_cloud_asset == Some(true)
+            || (merged.has_cloud_asset.is_none() && old_att.has_cloud_asset.is_some())
+        {
+            merged.has_cloud_asset = old_att.has_cloud_asset;
+        }
+        merged
+    }
+}
+
+/// Merge `existing` metadata into `incoming` when deduplicating a message across
+/// live APNs delivery and CloudKit history sync (in either arrival order).
+fn merge_stored_message_metadata(
+    existing: &StoredMessage,
+    incoming: &mut StoredMessage,
+    incoming_is_cloud: bool,
+) {
+    if is_missing_or_unknown_id(&incoming.chat_id) && !is_missing_or_unknown_id(&existing.chat_id) {
+        incoming.chat_id = existing.chat_id.clone();
+    } else if incoming_is_cloud
+        && crate::cloud_records::is_opaque_hex_record_id(&incoming.chat_id)
+        && !is_missing_or_unknown_id(&existing.chat_id)
+        && !crate::cloud_records::is_opaque_hex_record_id(&existing.chat_id)
+    {
+        incoming.chat_id = existing.chat_id.clone();
+    }
+
+    if is_missing_or_unknown_id(&incoming.sender) && !is_missing_or_unknown_id(&existing.sender) {
+        incoming.sender = existing.sender.clone();
+    }
+
+    incoming.is_from_me |= existing.is_from_me;
+    incoming.is_audio_message |= existing.is_audio_message;
+    incoming.unsent |= existing.unsent;
+
+    if incoming.subject.is_none() {
+        incoming.subject = existing.subject.clone();
+    }
+    if incoming.timestamp_ns.is_none() || incoming.timestamp_ns == Some(0) {
+        incoming.timestamp_ns = existing.timestamp_ns;
+    }
+    if incoming.verified.is_none() {
+        incoming.verified = existing.verified;
+    }
+    if incoming.reply_to_guid.is_none() {
+        incoming.reply_to_guid = existing.reply_to_guid.clone();
+    }
+    if incoming.effect_id.is_none() {
+        incoming.effect_id = existing.effect_id.clone();
+    }
+    if incoming.balloon_bundle_id.is_none() {
+        incoming.balloon_bundle_id = existing.balloon_bundle_id.clone();
+    }
+    if incoming.balloon_payload_b64.is_none() {
+        incoming.balloon_payload_b64 = existing.balloon_payload_b64.clone();
+    }
+
+    let incoming_had_edits = !incoming.edits.is_empty();
+    if !existing.edits.is_empty() {
+        let mut merged = existing.edits.clone();
+        for e in std::mem::take(&mut incoming.edits) {
+            if let Some(prev) = merged
+                .iter_mut()
+                .find(|old| old.text == e.text && old.part_index == e.part_index)
+            {
+                if prev.timestamp_ns.is_none() && e.timestamp_ns.is_some() {
+                    prev.timestamp_ns = e.timestamp_ns;
+                }
+            } else {
+                merged.push(e);
+            }
+        }
+        incoming.edits = merged;
+    }
+
+    if incoming.unsent {
+        incoming.text = None;
+    } else if !existing.edits.is_empty() && !incoming_had_edits && existing.text.is_some() {
+        // Keep the live edited text rather than reverting to an older pre-edit snapshot.
+        incoming.text = existing.text.clone();
+    } else if is_blank_or_placeholder_text(&incoming.text)
+        && !is_blank_or_placeholder_text(&existing.text)
+    {
+        incoming.text = existing.text.clone();
+    }
+
+    for (dst, src) in [
+        (&mut incoming.delivered_by, &existing.delivered_by),
+        (&mut incoming.read_by, &existing.read_by),
+        (&mut incoming.played_by, &existing.played_by),
+    ] {
+        let mut merged = src.clone();
+        for who in dst.drain(..) {
+            if !merged.contains(&who) {
+                merged.push(who);
+            }
+        }
+        *dst = merged;
+    }
+
+    if !existing.reactions.is_empty() {
+        let mut merged = existing.reactions.clone();
+        for r in std::mem::take(&mut incoming.reactions) {
+            push_reaction_dedup(&mut merged, r);
+        }
+        incoming.reactions = merged;
+    }
+
+    if !existing.attachments.is_empty() {
+        let mut matched_existing = vec![false; existing.attachments.len()];
+        for att in &mut incoming.attachments {
+            let match_idx = existing
+                .attachments
+                .iter()
+                .enumerate()
+                .find(|(idx, old)| {
+                    !matched_existing[*idx] && old.guid.trim().eq_ignore_ascii_case(att.guid.trim())
+                })
+                .or_else(|| {
+                    existing
+                        .attachments
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, old)| {
+                            !matched_existing[*idx] && attachments_match_for_dedup(old, att)
+                        })
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = match_idx {
+                matched_existing[idx] = true;
+                *att = merge_attachment_pair(&existing.attachments[idx], att, incoming_is_cloud);
+            }
+        }
+        for (idx, old_att) in existing.attachments.iter().enumerate() {
+            if !matched_existing[idx] {
+                incoming.attachments.push(old_att.clone());
+            }
+        }
+    }
+}
+
 fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1630,18 +1814,31 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
             std::process::id(),
             hex::encode(suffix)
         ));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| IMessageError::Storage(format!("store open tmp: {e}")))?;
-        file.write_all(bytes)
-            .map_err(|e| IMessageError::Storage(format!("store write tmp: {e}")))?;
-        file.sync_all()
-            .map_err(|e| IMessageError::Storage(format!("store sync tmp: {e}")))?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| IMessageError::Storage(format!("store rename: {e}")))?;
+        let write_result = (|| -> Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| IMessageError::Storage(format!("store open tmp: {e}")))?;
+            file.write_all(bytes)
+                .map_err(|e| IMessageError::Storage(format!("store write tmp: {e}")))?;
+            file.sync_all()
+                .map_err(|e| IMessageError::Storage(format!("store sync tmp: {e}")))?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+                .map_err(|e| IMessageError::Storage(format!("store rename: {e}")))?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Some(parent) = path.parent() {
+            if let Ok(dir_file) = std::fs::File::open(parent) {
+                let _ = dir_file.sync_all();
+            }
+        }
     }
     #[cfg(not(unix))]
     {
@@ -2196,6 +2393,256 @@ mod tests {
             Some(&[7, 8, 9][..])
         );
         assert_eq!(reloaded.service_certs().len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bidirectional_apns_and_cloudkit_dedup_preserves_metadata_edits_unsent_and_attachments() {
+        let mut suffix = [0u8; 6];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut suffix);
+        let dir = std::env::temp_dir().join(format!("imsg-store-dedup-{}", hex::encode(suffix)));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = LocalStore::open(&dir).unwrap();
+
+        // 1. Live APNs message arrives with rich metadata, live attachment, edit, reaction, and verification.
+        let mut live = IMMessage::new_text(
+            "original live text",
+            vec!["mailto:alice@example.com".into(), "mailto:bob@example.com".into()],
+            "mailto:alice@example.com".into(),
+        );
+        live.subject = Some("Important".into());
+        live.effect = Some("com.apple.messages.effect.CKConfettiEffect".into());
+        live.reply_to_guid = Some("PARENT-GUID-1".into());
+        live.balloon_bundle_id = Some("com.apple.messages.URLBalloonProvider".into());
+        live.balloon_payload = Some(b"bplist00-demo".to_vec());
+        live.attachments.push(crate::message_ops::AttachmentXml {
+            name: "photo.heic".into(),
+            mime_type: Some("image/heic".into()),
+            uti_type: Some("public.heic".into()),
+            mmcs_url: "https://p42-content.icloud.com/live-1".into(),
+            mmcs_owner: "OWNER-LIVE".into(),
+            signature: vec![0x81; 21],
+            decryption_key: [0x22; 32],
+            file_size: 4096,
+            ..Default::default()
+        });
+        let guid = live.id.to_uppercase();
+        assert!(store.apply_event(&ReceivedEvent::Message {
+            msg: live.clone(),
+            sender: "mailto:alice@example.com".into(),
+            verified: Some(true),
+            wants_delivered: true,
+            timestamp_ns: Some(10_000),
+            target_uri: None,
+        }));
+        let meta = EventMeta {
+            sender: Some("mailto:alice@example.com".into()),
+            uuid: Some("E1".into()),
+            timestamp_ns: Some(10_500),
+            verified: Some(true),
+        };
+        assert!(store.apply_event(&ReceivedEvent::Edit {
+            payload: EditPayload {
+                target_guid: guid.clone(),
+                new_text: "edited live text".into(),
+                new_html: None,
+                part_index: 0,
+            },
+            meta: meta.clone(),
+        }));
+        // Duplicate live reaction is deduplicated.
+        let react_ev = ReceivedEvent::Reaction {
+            payload: ReactionPayload {
+                target_guid: guid.clone(),
+                target_part: Some(0),
+                target_text: "edited live text".into(),
+                reaction: Reaction::from_index(0, None).unwrap(),
+                enable: true,
+                participants: vec![],
+                after_guid: None,
+                sender_guid: None,
+                group_name: None,
+                sticker_attachment: None,
+            },
+            meta: meta.clone(),
+        };
+        assert!(store.apply_event(&react_ev));
+        assert!(!store.apply_event(&react_ev), "duplicate live reaction must not re-add");
+
+        // Now CloudKit history sync delivers a stale/partial snapshot of the same GUID
+        // (with opaque hex chat_id, None verified/subject/effect/reply/balloon, pre-edit text,
+        // and CloudKit `at_0_<GUID>` attachment referencing the same `photo.heic`).
+        assert!(!store.merge_cloud_message(StoredMessage {
+            guid: guid.to_lowercase(),
+            chat_id: "0123456789abcdef0123456789abcdef".into(),
+            sender: "unknown".into(),
+            text: Some("original live text".into()),
+            timestamp_ns: None,
+            verified: None,
+            attachments: vec![StoredAttachment {
+                guid: format!("at_0_{guid}"),
+                filename: Some("photo.heic".into()),
+                mime_type: Some("image/heic".into()),
+                uti: Some("public.heic".into()),
+                mmcs_url: Some("cloudkit:attachmentManateeZone:ATT-REC-1".into()),
+                size: Some(4096),
+                has_cloud_asset: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+
+        assert_eq!(store.message_count(), 1);
+        let merged = store.get_message(&guid).unwrap();
+        assert_eq!(merged.chat_id, "mailto:alice@example.com");
+        assert_eq!(merged.sender, "mailto:alice@example.com");
+        assert_eq!(merged.text.as_deref(), Some("edited live text"));
+        assert_eq!(merged.edits.len(), 1);
+        assert_eq!(merged.reactions.len(), 1);
+        assert_eq!(merged.verified, Some(true));
+        assert_eq!(merged.subject.as_deref(), Some("Important"));
+        assert_eq!(
+            merged.effect_id.as_deref(),
+            Some("com.apple.messages.effect.CKConfettiEffect")
+        );
+        assert_eq!(merged.reply_to_guid.as_deref(), Some("PARENT-GUID-1"));
+        assert_eq!(
+            merged.balloon_bundle_id.as_deref(),
+            Some("com.apple.messages.URLBalloonProvider")
+        );
+        assert!(merged.balloon_payload_b64.is_some());
+        assert_eq!(merged.timestamp_ns, Some(10_000));
+        // Attachment deduplicated into 1 entry carrying BOTH live MMCS keys and cloud asset flag.
+        assert_eq!(merged.attachments.len(), 1);
+        assert_eq!(merged.attachments[0].has_cloud_asset, Some(true));
+        assert!(merged.attachments[0].mmcs_signature_hex.is_some());
+        assert!(merged.attachments[0].decryption_key_hex.is_some());
+
+        // Live unsend must never be resurrected by a subsequent CloudKit resync.
+        assert!(store.apply_event(&ReceivedEvent::Unsend {
+            payload: UnsendPayload {
+                target_guid: guid.clone(),
+                part_index: 0,
+            },
+            meta: meta.clone(),
+        }));
+        store.merge_cloud_message(StoredMessage {
+            guid: guid.clone(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            text: Some("resurrected?".into()),
+            ..Default::default()
+        });
+        let after_unsend = store.get_message(&guid).unwrap();
+        assert!(after_unsend.unsent);
+        assert!(after_unsend.text.is_none());
+
+        // 2. Reverse order: CloudKit message arrives first (with reaction, edit, local_path),
+        //    then live APNs message arrives for the same GUID -> must preserve all CloudKit state!
+        let rev_guid = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+        assert!(store.merge_cloud_message(StoredMessage {
+            guid: rev_guid.into(),
+            chat_id: "mailto:carol@example.com".into(),
+            sender: "mailto:carol@example.com".into(),
+            text: Some("cloud text".into()),
+            timestamp_ns: Some(20_000),
+            reactions: vec![StoredReaction {
+                sender: Some("mailto:dave@example.com".into()),
+                reaction_label: "Love".into(),
+                part_index: 0,
+                removed: false,
+                timestamp_ns: Some(20_100),
+            }],
+            attachments: vec![StoredAttachment {
+                guid: format!("at_0_{rev_guid}"),
+                filename: Some("clip.mp4".into()),
+                local_path: Some("/cache/clip.mp4".into()),
+                has_cloud_asset: Some(true),
+                size: Some(8192),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+
+        // Out-of-order live reaction before a third message arrives buffers and attaches automatically.
+        let ooo_guid = "99999999-8888-4777-8666-555555555555";
+        assert!(store.apply_event(&ReceivedEvent::Reaction {
+            payload: ReactionPayload {
+                target_guid: ooo_guid.into(),
+                target_part: Some(0),
+                target_text: "future".into(),
+                reaction: Reaction::from_index(1, None).unwrap(),
+                enable: true,
+                participants: vec![],
+                after_guid: None,
+                sender_guid: None,
+                group_name: None,
+                sticker_attachment: None,
+            },
+            meta: meta.clone(),
+        }));
+
+        let mut apns_rev = IMMessage::new_text(
+            "cloud text",
+            vec!["mailto:carol@example.com".into(), "mailto:me@example.com".into()],
+            "mailto:carol@example.com".into(),
+        );
+        apns_rev.id = rev_guid.into();
+        apns_rev.attachments.push(crate::message_ops::AttachmentXml {
+            name: "clip.mp4".into(),
+            mime_type: Some("video/mp4".into()),
+            uti_type: Some("public.mpeg-4".into()),
+            mmcs_url: "https://p42-content.icloud.com/clip-live".into(),
+            mmcs_owner: "OWNER-CAROL".into(),
+            signature: vec![0x81; 21],
+            decryption_key: [0x33; 32],
+            file_size: 8192,
+            ..Default::default()
+        });
+        assert!(store.apply_event(&ReceivedEvent::Message {
+            msg: apns_rev,
+            sender: "mailto:carol@example.com".into(),
+            verified: Some(true),
+            wants_delivered: true,
+            timestamp_ns: Some(20_000),
+            target_uri: None,
+        }));
+        let rev_merged = store.get_message(rev_guid).unwrap();
+        assert_eq!(rev_merged.verified, Some(true));
+        assert_eq!(rev_merged.reactions.len(), 1);
+        assert_eq!(rev_merged.attachments.len(), 1);
+        assert_eq!(
+            rev_merged.attachments[0].local_path.as_deref(),
+            Some("/cache/clip.mp4")
+        );
+        assert_eq!(rev_merged.attachments[0].has_cloud_asset, Some(true));
+        assert!(rev_merged.attachments[0].mmcs_signature_hex.is_some());
+
+        // Now deliver the third message; buffered live reaction attaches automatically.
+        let mut ooo_msg = IMMessage::new_text(
+            "future",
+            vec!["mailto:carol@example.com".into(), "mailto:me@example.com".into()],
+            "mailto:carol@example.com".into(),
+        );
+        ooo_msg.id = ooo_guid.into();
+        assert!(store.apply_event(&ReceivedEvent::Message {
+            msg: ooo_msg,
+            sender: "mailto:carol@example.com".into(),
+            verified: Some(true),
+            wants_delivered: false,
+            timestamp_ns: Some(30_000),
+            target_uri: None,
+        }));
+        assert_eq!(store.get_message(ooo_guid).unwrap().reactions.len(), 1);
+
+        // Atomic save leaves zero leftover .tmp files in the directory.
+        store.save().unwrap();
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(entries, vec![STORE_FILENAME.to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
