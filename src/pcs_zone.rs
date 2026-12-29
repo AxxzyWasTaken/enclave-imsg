@@ -25,7 +25,7 @@ use aes::{Aes128, Aes256};
 use num_bigint::BigUint;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// RFC 3394 default initial value (`0xA6A6A6A6A6A6A6A6`).
 const AES_KW_IV: [u8; 8] = [0xA6; 8];
@@ -365,10 +365,95 @@ pub fn parse_all_pcs_private_keys(raw: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         return out;
     }
     if (raw[0] & 0x20) != 0 {
-        collect_der_pcs_keys(raw, 0, &mut push_unique);
+        // Support both single DER container and concatenated top-level DER TLVs.
+        let mut cursor = raw;
+        let mut parsed_any = false;
+        while !cursor.is_empty() {
+            let Ok((item, rest)) = parse_der_tlv(cursor) else {
+                break;
+            };
+            if (item.tag & 0x20) == 0 {
+                break;
+            }
+            let consumed = cursor.len() - rest.len();
+            collect_der_pcs_keys(&cursor[..consumed], 0, false, &mut push_unique);
+            parsed_any = true;
+            cursor = rest;
+        }
+        if !parsed_any {
+            collect_der_pcs_keys(raw, 0, false, &mut push_unique);
+        }
     }
     if let Ok(pair) = parse_raw_pcs_key_bytes(raw) {
         push_unique(pair);
+    }
+    out
+}
+
+/// Extract only structurally/cryptographically verified P-256 EC private keys
+/// (SEC1 `ECPrivateKey`, verified 64/96/97-byte `(pub_x, d)` blobs, or sibling
+/// `(pub, scalar)` pairs) — never guessing that an arbitrary 32-byte blob is an
+/// EC scalar instead of an AES-256 symmetric key.
+fn parse_verified_ec_private_keys(raw: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut push_unique = |pair: (Vec<u8>, Vec<u8>)| {
+        if pair.1.len() == 32
+            && !pair.1.iter().all(|&b| b == 0)
+            && !out.iter().any(|(_, d)| d == &pair.1)
+        {
+            out.push(pair);
+        }
+    };
+
+    if raw.is_empty() {
+        return out;
+    }
+    if raw.starts_with(b"bplist00") {
+        if let Ok(val) = plist::from_bytes::<plist::Value>(raw) {
+            collect_plist_pcs_keys(&val, 0, &mut push_unique);
+        }
+        if let Ok(expanded) = crate::nsarchive::expand_root(raw) {
+            collect_plist_pcs_keys(&expanded, 0, &mut push_unique);
+        }
+        return out;
+    }
+    if raw.len() > 32 && (raw[0] & 0x20) != 0 {
+        let mut cursor = raw;
+        while !cursor.is_empty() {
+            let Ok((item, rest)) = parse_der_tlv(cursor) else {
+                break;
+            };
+            if (item.tag & 0x20) == 0 {
+                break;
+            }
+            let consumed = cursor.len() - rest.len();
+            collect_der_pcs_keys(&cursor[..consumed], 0, true, &mut push_unique);
+            cursor = rest;
+        }
+    }
+    match raw.len() {
+        96 => {
+            if let Ok((x, d)) = parse_raw_pcs_key_bytes(raw) {
+                if p256::public_x_from_scalar(&d) == x {
+                    push_unique((x, d));
+                }
+            }
+        }
+        97 if raw[0] == 0x04 => {
+            let x = &raw[1..33];
+            let d = &raw[65..97];
+            if p256::public_x_from_scalar(d) == x {
+                push_unique((x.to_vec(), d.to_vec()));
+            }
+        }
+        64 => {
+            let x = &raw[0..32];
+            let d = &raw[32..64];
+            if p256::public_x_from_scalar(d) == x {
+                push_unique((x.to_vec(), d.to_vec()));
+            }
+        }
+        _ => {}
     }
     out
 }
@@ -383,8 +468,8 @@ fn collect_plist_pcs_keys<F: FnMut((Vec<u8>, Vec<u8>))>(
     }
     match val {
         plist::Value::Data(bytes) => {
-            if bytes.len() >= 32 {
-                for pair in parse_all_pcs_private_keys(bytes) {
+            if bytes.len() > 32 {
+                for pair in parse_verified_ec_private_keys(bytes) {
                     push(pair);
                 }
             }
@@ -406,6 +491,7 @@ fn collect_plist_pcs_keys<F: FnMut((Vec<u8>, Vec<u8>))>(
 fn collect_der_pcs_keys<F: FnMut((Vec<u8>, Vec<u8>))>(
     der: &[u8],
     depth: usize,
+    strict: bool,
     push: &mut F,
 ) {
     if depth > 16 {
@@ -472,19 +558,20 @@ fn collect_der_pcs_keys<F: FnMut((Vec<u8>, Vec<u8>))>(
     for child in &children {
         if (child.tag & 0x20) != 0 {
             let nested = der_tlv(child.tag, child.value);
-            collect_der_pcs_keys(&nested, depth + 1, push);
+            collect_der_pcs_keys(&nested, depth + 1, strict, push);
         } else if child.tag == 0x04 {
             if child.value.starts_with(b"bplist00") {
-                for pair in parse_all_pcs_private_keys(child.value) {
+                for pair in parse_verified_ec_private_keys(child.value) {
                     push(pair);
                 }
             } else if child.value.first().is_some_and(|&b| (b & 0x20) != 0) {
-                collect_der_pcs_keys(child.value, depth + 1, push);
+                collect_der_pcs_keys(child.value, depth + 1, strict, push);
             }
         }
     }
 
-    // Fallback: pair of 32-byte OCTET STRINGs where one derives the other, or standalone verified 32-byte scalar.
+    // Fallback: pair of 32-byte OCTET STRINGs where one derives the other, or
+    // 65B uncompressed pubkey / 66B BIT STRING paired with a 32-byte private scalar.
     let octets32: Vec<&[u8]> = children
         .iter()
         .filter(|c| c.tag == 0x04 && c.value.len() == 32)
@@ -503,8 +590,34 @@ fn collect_der_pcs_keys<F: FnMut((Vec<u8>, Vec<u8>))>(
             }
         }
     }
-    if let Ok(pair) = parse_der_pcs_key(der, depth) {
-        push(pair);
+    for d in &octets32 {
+        let derived_x = p256::public_x_from_scalar(d);
+        if derived_x.len() != 32 {
+            continue;
+        }
+        let has_matching_pub = children.iter().any(|c| {
+            (c.tag == 0x04 && c.value.len() == 65 && c.value[0] == 0x04 && &c.value[1..33] == derived_x.as_slice())
+                || (c.tag == 0x04 && c.value.len() == 64 && &c.value[0..32] == derived_x.as_slice())
+                || (c.tag == 0x03
+                    && c.value.len() == 66
+                    && c.value[0] == 0x00
+                    && c.value[1] == 0x04
+                    && &c.value[2..34] == derived_x.as_slice())
+        });
+        if has_matching_pub {
+            push((derived_x, (*d).to_vec()));
+        }
+    }
+    // Single-child SEQUENCE { OCTET STRING(32 B scalar) } wrapper (non-strict only).
+    if !strict
+        && top.tag == 0x30
+        && children.len() == 1
+        && children[0].tag == 0x04
+        && children[0].value.len() == 32
+    {
+        if let Ok(pair) = parse_raw_pcs_key_bytes(children[0].value) {
+            push(pair);
+        }
     }
 }
 
@@ -987,12 +1100,135 @@ pub fn wrap_record(record_key: &[u8], zone_ec_pub: &[u8]) -> Result<Vec<u8>> {
     Ok(der_tlv(0x30, &outer))
 }
 
-/// Unwrap a CloudKit record (or zone template) `protectionInfo` DER blob using
-/// the zone's 32-byte P-256 private scalar.
-pub fn unwrap_record(protection_der: &[u8], zone_ec_priv: &[u8]) -> Result<Vec<u8>> {
+/// All key material unwrapped from a CloudKit zone's `protectionInfo` DER blob
+/// across one or more PCS key rotations.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct UnwrappedZone {
+    /// All valid zone master keys unwrapped from `zone.protection_info`
+    /// (current primary master key first, followed by any additional/prior keys).
+    pub master_keys: Vec<Vec<u8>>,
+    /// All valid zone P-256 EC private scalars (32 B each) extracted from the
+    /// zone's encrypted keybag across key rotations (deduplicated, in order).
+    pub ec_priv_keys: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for UnwrappedZone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnwrappedZone")
+            .field("master_key_count", &self.master_keys.len())
+            .field("ec_identity_count", &self.ec_priv_keys.len())
+            .finish()
+    }
+}
+
+impl UnwrappedZone {
+    /// Primary zone master key (first unwrapped master key).
+    pub fn primary_master_key(&self) -> &[u8] {
+        self.master_keys.first().map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Primary zone EC P-256 private scalar (first recovered zone identity).
+    pub fn primary_ec_priv(&self) -> &[u8] {
+        self.ec_priv_keys.first().map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Unwrap a record `protectionInfo` DER blob against ANY valid EC identity
+    /// in this zone.
+    pub fn unwrap_record_key(&self, protection_der: &[u8]) -> Result<Vec<u8>> {
+        unwrap_record_with_identities(protection_der, &self.ec_priv_keys)
+    }
+
+    /// Unwrap a zone record template (or per-record `protectionInfo`) DER blob
+    /// against ANY valid EC identity in this zone, also extracting prior field
+    /// keys from the template's authenticated PCS v3 encrypted attributes.
+    pub fn unwrap_record_template(&self, template_der: &[u8]) -> Result<UnwrappedRecordTemplate> {
+        unwrap_record_template(template_der, &self.ec_priv_keys)
+    }
+
+    /// Assemble the ordered, deduplicated pool of candidate PCS field keys for a
+    /// record in this zone: per-record keys first, then zone template current and
+    /// prior keys, then zone master keys.
+    pub fn candidate_field_keys(
+        &self,
+        per_record_template: Option<&UnwrappedRecordTemplate>,
+        zone_template: Option<&UnwrappedRecordTemplate>,
+    ) -> Vec<Vec<u8>> {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let mut push_unique = |k: &[u8]| {
+            if !k.is_empty() && !keys.iter().any(|existing| existing.as_slice() == k) {
+                keys.push(k.to_vec());
+            }
+        };
+        if let Some(rec_tpl) = per_record_template {
+            push_unique(&rec_tpl.master_key);
+            for pk in &rec_tpl.prior_keys {
+                push_unique(pk);
+            }
+        }
+        if let Some(ztpl) = zone_template {
+            push_unique(&ztpl.master_key);
+            for pk in &ztpl.prior_keys {
+                push_unique(pk);
+            }
+        }
+        for zm in &self.master_keys {
+            push_unique(zm);
+        }
+        keys
+    }
+}
+
+/// Unwrapped key material from a CloudKit zone `record_protection_info` template
+/// or a per-record `protection_info` DER blob.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct UnwrappedRecordTemplate {
+    /// Primary record/template master key unwrapped via RFC 6637 against one of
+    /// the zone's valid EC identities.
+    pub master_key: Vec<u8>,
+    /// Additional/prior symmetric field keys carried in additional wrapped entries
+    /// or authenticated PCS v3 encrypted attributes across PCS key rotations.
+    pub prior_keys: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for UnwrappedRecordTemplate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnwrappedRecordTemplate")
+            .field("master_key_len", &self.master_key.len())
+            .field("prior_key_count", &self.prior_keys.len())
+            .finish()
+    }
+}
+
+impl UnwrappedRecordTemplate {
+    /// Return all candidate keys in priority order (`master_key`, then `prior_keys`).
+    pub fn all_keys(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(1 + self.prior_keys.len());
+        if !self.master_key.is_empty() {
+            out.push(self.master_key.clone());
+        }
+        for k in &self.prior_keys {
+            if !k.is_empty() && !out.iter().any(|existing| existing == k) {
+                out.push(k.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Unwrap ALL RFC 6637 wrapped symmetric keys in `protection_der` that match ANY
+/// P-256 private scalar in `recipient_privs`.
+pub fn unwrap_all_records_with_identities(
+    protection_der: &[u8],
+    recipient_privs: &[Vec<u8>],
+) -> Result<Vec<Vec<u8>>> {
     if protection_der.is_empty() {
         return Err(IMessageError::Crypto(
             "empty record protectionInfo DER".into(),
+        ));
+    }
+    if recipient_privs.is_empty() {
+        return Err(IMessageError::Crypto(
+            "no recipient EC identities provided for record unwrap".into(),
         ));
     }
     let mut candidates = Vec::new();
@@ -1000,17 +1236,276 @@ pub fn unwrap_record(protection_der: &[u8], zone_ec_priv: &[u8]) -> Result<Vec<u
         candidates.push(pair);
     }
     collect_rfc6637_candidates(protection_der, 0, &mut candidates);
+    if candidates.is_empty() {
+        return Err(IMessageError::Crypto(
+            "no RFC 6637 wrapped key found in record protectionInfo".into(),
+        ));
+    }
 
+    let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut last_err = None;
     for (eph_pub, wrapped) in candidates {
-        match rfc6637_unwrap(eph_pub, wrapped, zone_ec_priv) {
-            Ok(key) => return Ok(key),
-            Err(e) => last_err = Some(e),
+        for priv_scalar in recipient_privs {
+            if priv_scalar.len() != 32 {
+                continue;
+            }
+            match rfc6637_unwrap(eph_pub, wrapped, priv_scalar) {
+                Ok(key) => {
+                    if !keys.iter().any(|existing| existing == &key) {
+                        keys.push(key);
+                    }
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        IMessageError::Crypto("no RFC 6637 wrapped key found in record protectionInfo".into())
-    }))
+    if keys.is_empty() {
+        return Err(last_err.unwrap_or_else(|| {
+            IMessageError::Crypto(
+                "no valid zone identity could unwrap record protectionInfo".into(),
+            )
+        }));
+    }
+    Ok(keys)
+}
+
+/// Unwrap a CloudKit record (or zone template) `protectionInfo` DER blob using
+/// any valid 32-byte P-256 private scalar from `zone_ec_privs`.
+pub fn unwrap_record_with_identities(
+    protection_der: &[u8],
+    zone_ec_privs: &[Vec<u8>],
+) -> Result<Vec<u8>> {
+    let mut keys = unwrap_all_records_with_identities(protection_der, zone_ec_privs)?;
+    Ok(keys.remove(0))
+}
+
+/// Unwrap a CloudKit record (or zone template) `protectionInfo` DER blob using
+/// the zone's 32-byte P-256 private scalar.
+pub fn unwrap_record(protection_der: &[u8], zone_ec_priv: &[u8]) -> Result<Vec<u8>> {
+    unwrap_record_with_identities(protection_der, &[zone_ec_priv.to_vec()])
+}
+
+fn parse_protection_info_outer(der: &[u8]) -> Result<(Option<u64>, Vec<DerItem<'_>>)> {
+    let (mut top, _) = parse_der_tlv(der)?;
+    if top.tag == 0x61 {
+        let (inner, _) = parse_der_tlv(top.value)?;
+        top = inner;
+    }
+    if top.tag != 0x30 {
+        return Err(IMessageError::Crypto(
+            "protectionInfo is not a DER SEQUENCE".into(),
+        ));
+    }
+    let children = parse_der_children(top.value)?;
+    let sig_version: Option<u64> = children
+        .iter()
+        .find(|c| c.tag == 0x02)
+        .and_then(|c| der_parse_u64(c.value));
+    Ok((sig_version, children))
+}
+
+/// Unwrap a CloudKit zone `record_protection_info` template (or per-record
+/// `protection_info`) across all valid zone identities, and decrypt any
+/// authenticated PCS v3 encrypted attributes to recover prior generation field
+/// keys.
+///
+/// Fails closed if no zone identity can unwrap the template master key OR if any
+/// authenticated PCS v3 encrypted-attribute payload fails GCM verification.
+pub fn unwrap_record_template(
+    template_der: &[u8],
+    zone_ec_privs: &[Vec<u8>],
+) -> Result<UnwrappedRecordTemplate> {
+    let mut unwrapped_masters = unwrap_all_records_with_identities(template_der, zone_ec_privs)?;
+    let master_key = unwrapped_masters.remove(0);
+    let mut prior_keys: Vec<Vec<u8>> = unwrapped_masters;
+
+    let Ok((sig_version, children)) = parse_protection_info_outer(template_der) else {
+        // Raw RFC 6637 blob without outer ProtectionInfo SEQUENCE has no attributes.
+        return Ok(UnwrappedRecordTemplate {
+            master_key,
+            prior_keys,
+        });
+    };
+
+    let mut enc_payloads: Vec<&[u8]> = Vec::new();
+    collect_protection_info_pcs_v3_attrs(&children, 0, &mut enc_payloads);
+
+    if !enc_payloads.is_empty() {
+        // Build ordered decryption key candidates for the template's encrypted attributes.
+        let mut attr_dec_keys: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+        let all_masters: Vec<&[u8]> = std::iter::once(master_key.as_slice())
+            .chain(prior_keys.iter().map(Vec::as_slice))
+            .collect();
+        for mk in all_masters {
+            let sk = pcs::derive_share_key(mk);
+            match sig_version {
+                Some(5) => {
+                    attr_dec_keys.push(Zeroizing::new(mk.to_vec()));
+                    attr_dec_keys.push(Zeroizing::new(sk.to_vec()));
+                }
+                _ => {
+                    attr_dec_keys.push(Zeroizing::new(sk.to_vec()));
+                    attr_dec_keys.push(Zeroizing::new(mk.to_vec()));
+                }
+            }
+        }
+
+        let mut push_prior = |k: Vec<u8>| {
+            if (k.len() == 16 || k.len() == 32)
+                && !k.iter().all(|&b| b == 0)
+                && k != master_key
+                && !prior_keys.iter().any(|existing| existing == &k)
+            {
+                prior_keys.push(k);
+            }
+        };
+
+        for payload in enc_payloads {
+            let mut decrypted: Option<Zeroizing<Vec<u8>>> = None;
+            let mut last_err: Option<IMessageError> = None;
+            for dec_key in &attr_dec_keys {
+                match pcs::decrypt(dec_key, payload, b"") {
+                    Ok(pt) => {
+                        decrypted = Some(Zeroizing::new(pt));
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let pt = decrypted.ok_or_else(|| {
+                last_err.unwrap_or_else(|| {
+                    IMessageError::Crypto(
+                        "record template authenticated attributes failed PCS v3 decryption".into(),
+                    )
+                })
+            })?;
+            for k in extract_symmetric_keys_from_authenticated_attrs(&pt, &[]) {
+                push_prior(k);
+            }
+        }
+    }
+
+    Ok(UnwrappedRecordTemplate {
+        master_key,
+        prior_keys,
+    })
+}
+
+/// Wrap a record template master key and optional prior generation field keys
+/// into a PCS DER `ProtectionInfo` blob under `zone_ec_pub`.
+///
+/// When `prior_keys` is non-empty, they are encoded into an authenticated PCS v3
+/// encrypted-attributes `OCTET STRING` encrypted under `master_key` (`sig_version == 5`)
+/// or `pcs::derive_share_key(master_key)` (other versions).
+pub fn wrap_record_template(
+    master_key: &[u8],
+    prior_keys: &[&[u8]],
+    zone_ec_pub: &[u8],
+    sig_version: u8,
+) -> Result<Vec<u8>> {
+    let (eph_pub, wrapped) = rfc6637_wrap(master_key, zone_ec_pub)?;
+    let rfc_blob = encode_rfc6637_blob(&eph_pub, &wrapped);
+    let (rx, _) = decode_p256_point(zone_ec_pub)?;
+    let recip_id = &Sha256::digest(&rx)[..20];
+
+    let mut entry_body = Vec::new();
+    entry_body.extend_from_slice(&der_integer_u64(1));
+    entry_body.extend_from_slice(&der_tlv(0x04, recip_id));
+    entry_body.extend_from_slice(&der_tlv(0x04, &rfc_blob));
+    let set_of_keys = der_tlv(0x31, &der_tlv(0x30, &entry_body));
+
+    let mut outer = Vec::new();
+    outer.extend_from_slice(&der_integer_u64(sig_version as u64));
+    outer.extend_from_slice(&set_of_keys);
+
+    if !prior_keys.is_empty() {
+        let mut attrs_body = Vec::new();
+        for &pk in prior_keys {
+            let mut key_entry = Vec::new();
+            key_entry.extend_from_slice(&der_tlv(0x04, pk));
+            key_entry.extend_from_slice(&der_tlv(0x04, &pcs::key_id(pk)));
+            attrs_body.extend_from_slice(&der_tlv(0x30, &key_entry));
+        }
+        let attrs_der = Zeroizing::new(der_tlv(0x30, &attrs_body));
+        let enc_attrs = if sig_version == 5 {
+            pcs::encrypt(master_key, &attrs_der, b"")?
+        } else {
+            let share_key = pcs::derive_share_key(master_key);
+            pcs::encrypt(&share_key[..], &attrs_der, b"")?
+        };
+        outer.extend_from_slice(&der_tlv(0x04, &enc_attrs));
+    }
+
+    Ok(der_tlv(0x30, &outer))
+}
+
+/// Wrap a zone master key and multiple zone EC private scalars into a PCS zone
+/// `protectionInfo` DER blob wrapped to one or more PCS service public keys.
+pub fn wrap_zone_multi(
+    zone_master: &[u8],
+    zone_ec_privs: &[&[u8]],
+    service_pubs: &[&[u8]],
+    sig_version: u8,
+) -> Result<Vec<u8>> {
+    if zone_ec_privs.is_empty() {
+        return Err(IMessageError::Crypto(
+            "zone_ec_privs must contain at least one 32-byte key".into(),
+        ));
+    }
+    if service_pubs.is_empty() {
+        return Err(IMessageError::Crypto(
+            "service_pubs must contain at least one P-256 public key".into(),
+        ));
+    }
+
+    let mut inner_entries = Zeroizing::new(Vec::new());
+    for &zone_ec_priv in zone_ec_privs {
+        if zone_ec_priv.len() != 32 {
+            return Err(IMessageError::Crypto(
+                "each zone_ec_priv must be 32 bytes".into(),
+            ));
+        }
+        let zone_pub = p256::public_from_scalar(zone_ec_priv);
+        if zone_pub.len() != 65 {
+            return Err(IMessageError::Crypto(
+                "invalid zone P-256 private scalar".into(),
+            ));
+        }
+        let mut key96 = Zeroizing::new(Vec::with_capacity(96));
+        key96.extend_from_slice(&zone_pub[1..65]);
+        key96.extend_from_slice(zone_ec_priv);
+        inner_entries.extend_from_slice(&der_tlv(0x04, &key96));
+    }
+    let inner_der = Zeroizing::new(der_tlv(0x30, &inner_entries));
+
+    let inner_enc_blob = if sig_version == 5 {
+        pcs::encrypt(zone_master, &inner_der, b"")?
+    } else {
+        let share_key = pcs::derive_share_key(zone_master);
+        pcs::encrypt(&share_key[..], &inner_der, b"")?
+    };
+
+    let mut set_body = Vec::new();
+    for &service_pub in service_pubs {
+        let (eph_pub, wrapped) = rfc6637_wrap(zone_master, service_pub)?;
+        let rfc_blob = encode_rfc6637_blob(&eph_pub, &wrapped);
+        let (sx, _) = decode_p256_point(service_pub)?;
+        let recip_id = &Sha256::digest(&sx)[..20];
+
+        let mut entry_body = Vec::new();
+        entry_body.extend_from_slice(&der_integer_u64(1));
+        entry_body.extend_from_slice(&der_tlv(0x04, recip_id));
+        entry_body.extend_from_slice(&der_tlv(0x04, &rfc_blob));
+        set_body.extend_from_slice(&der_tlv(0x30, &entry_body));
+    }
+    let set_of_keys = der_tlv(0x31, &set_body);
+
+    let mut outer = Vec::new();
+    outer.extend_from_slice(&der_integer_u64(sig_version as u64));
+    outer.extend_from_slice(&set_of_keys);
+    outer.extend_from_slice(&der_tlv(0x04, &inner_enc_blob));
+    Ok(der_tlv(0x30, &outer))
 }
 
 /// Wrap a zone master key and zone EC private key into a PCS zone `protectionInfo`
@@ -1025,46 +1520,90 @@ pub fn wrap_zone(
     service_pub: &[u8],
     sig_version: u8,
 ) -> Result<Vec<u8>> {
-    if zone_ec_priv.len() != 32 {
+    wrap_zone_multi(zone_master, &[zone_ec_priv], &[service_pub], sig_version)
+}
+
+/// Unwrap ALL valid zone master keys and ALL valid zone P-256 EC private
+/// identities from a CloudKit zone's `protectionInfo` DER blob using one or more
+/// PCS service 32-byte private scalars.
+pub fn unwrap_zone_with_service_keys(
+    zone_pi_der: &[u8],
+    service_privs: &[Vec<u8>],
+) -> Result<UnwrappedZone> {
+    if zone_pi_der.is_empty() {
         return Err(IMessageError::Crypto(
-            "zone_ec_priv must be 32 bytes".into(),
+            "empty zone protectionInfo DER".into(),
         ));
     }
-    let (eph_pub, wrapped) = rfc6637_wrap(zone_master, service_pub)?;
-    let rfc_blob = encode_rfc6637_blob(&eph_pub, &wrapped);
-    let (sx, _) = decode_p256_point(service_pub)?;
-    let recip_id = &Sha256::digest(&sx)[..20];
+    // 1. Unwrap ALL zone master keys via RFC 6637 across all candidate service keys.
+    let mut master_keys = unwrap_all_records_with_identities(zone_pi_der, service_privs)?;
 
-    // Inner zone private key DER: SEQUENCE { OCTET STRING (96 B: x || y || d) }
-    let zone_pub = p256::public_from_scalar(zone_ec_priv);
-    if zone_pub.len() != 65 {
+    // 2. Parse the outer DER container (`0x61` APPLICATION 1 or `0x30` SEQUENCE)
+    //    to extract signature version & encrypted zone keybags.
+    let (sig_version, children) = parse_protection_info_outer(zone_pi_der)?;
+
+    // Collect candidate encrypted payloads (PCS v3 OCTET STRINGs starting with 0x03).
+    let mut enc_payloads: Vec<&[u8]> = Vec::new();
+    collect_protection_info_pcs_v3_attrs(&children, 0, &mut enc_payloads);
+    if enc_payloads.is_empty() {
+        collect_pcs_v3_payloads(&children, 0, &mut enc_payloads);
+    }
+
+    // Decrypt EVERY PCS v3 payload we can authenticate and collect ALL valid zone
+    // EC identities (never stopping at the first identity!) plus any prior zone
+    // master keys embedded in authenticated attributes.
+    let mut ec_priv_keys: Vec<Vec<u8>> = Vec::new();
+    let mut extra_master_keys: Vec<Vec<u8>> = Vec::new();
+
+    for payload in enc_payloads {
+        for zm in &master_keys {
+            let share_key = pcs::derive_share_key(zm);
+            let candidate_keys: [&[u8]; 2] = match sig_version {
+                Some(5) => [zm.as_slice(), &share_key[..]],
+                _ => [&share_key[..], zm.as_slice()],
+            };
+            let mut decrypted_pt: Option<Zeroizing<Vec<u8>>> = None;
+            for key in candidate_keys {
+                if let Ok(pt) = pcs::decrypt(key, payload, b"") {
+                    decrypted_pt = Some(Zeroizing::new(pt));
+                    break;
+                }
+            }
+            if let Some(pt) = decrypted_pt {
+                for (_pubx, priv_d) in parse_all_pcs_private_keys(&pt) {
+                    if !ec_priv_keys.iter().any(|existing| existing == &priv_d) {
+                        ec_priv_keys.push(priv_d);
+                    }
+                }
+                for sym in extract_symmetric_keys_from_authenticated_attrs(&pt, &ec_priv_keys) {
+                    if !master_keys.iter().any(|existing| existing == &sym)
+                        && !extra_master_keys.iter().any(|existing| existing == &sym)
+                    {
+                        extra_master_keys.push(sym);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if ec_priv_keys.is_empty() {
         return Err(IMessageError::Crypto(
-            "invalid zone P-256 private scalar".into(),
+            "failed to decrypt zone private key from zone protectionInfo".into(),
         ));
     }
-    let mut key96 = Zeroizing::new(Vec::with_capacity(96));
-    key96.extend_from_slice(&zone_pub[1..65]);
-    key96.extend_from_slice(zone_ec_priv);
-    let inner_der = Zeroizing::new(der_tlv(0x30, &der_tlv(0x04, &key96)));
 
-    let inner_enc_blob = if sig_version == 5 {
-        pcs::encrypt(zone_master, &inner_der, b"")?
-    } else {
-        let share_key = pcs::derive_share_key(zone_master);
-        pcs::encrypt(&share_key[..], &inner_der, b"")?
-    };
+    master_keys.extend(extra_master_keys);
+    Ok(UnwrappedZone {
+        master_keys,
+        ec_priv_keys,
+    })
+}
 
-    let mut entry_body = Vec::new();
-    entry_body.extend_from_slice(&der_integer_u64(1));
-    entry_body.extend_from_slice(&der_tlv(0x04, recip_id));
-    entry_body.extend_from_slice(&der_tlv(0x04, &rfc_blob));
-    let set_of_keys = der_tlv(0x31, &der_tlv(0x30, &entry_body));
-
-    let mut outer = Vec::new();
-    outer.extend_from_slice(&der_integer_u64(sig_version as u64));
-    outer.extend_from_slice(&set_of_keys);
-    outer.extend_from_slice(&der_tlv(0x04, &inner_enc_blob));
-    Ok(der_tlv(0x30, &outer))
+/// Unwrap ALL valid zone master keys and ALL valid zone P-256 EC identities from
+/// `zone_pi_der` using a single PCS service private scalar.
+pub fn unwrap_zone_all(zone_pi_der: &[u8], service_priv: &[u8]) -> Result<UnwrappedZone> {
+    unwrap_zone_with_service_keys(zone_pi_der, &[service_priv.to_vec()])
 }
 
 /// Unwrap a CloudKit zone's `protectionInfo` DER blob using the PCS service
@@ -1072,64 +1611,56 @@ pub fn wrap_zone(
 ///
 /// Returns `(zone_master, zone_ec_priv)`.
 pub fn unwrap_zone(zone_pi_der: &[u8], service_priv: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-    if zone_pi_der.is_empty() {
-        return Err(IMessageError::Crypto(
-            "empty zone protectionInfo DER".into(),
-        ));
-    }
-    // 1. Unwrap the zone master key via RFC 6637 under the service private key.
-    let zone_master = unwrap_record(zone_pi_der, service_priv)?;
+    let unwrapped = unwrap_zone_all(zone_pi_der, service_priv)?;
+    Ok((
+        unwrapped.primary_master_key().to_vec(),
+        unwrapped.primary_ec_priv().to_vec(),
+    ))
+}
 
-    // 2. Parse the outer DER container (`0x61` APPLICATION 1 or `0x30` SEQUENCE)
-    //    to extract signature version & encrypted zone keybag.
-    let (mut top, _) = parse_der_tlv(zone_pi_der)?;
-    if top.tag == 0x61 {
-        let (inner, _) = parse_der_tlv(top.value)?;
-        top = inner;
-    }
-    if top.tag != 0x30 {
-        return Err(IMessageError::Crypto(
-            "zone protectionInfo is not a DER SEQUENCE".into(),
-        ));
-    }
-    let children = parse_der_children(top.value)?;
-
-    let sig_version: Option<u64> = children
-        .iter()
-        .find(|c| c.tag == 0x02)
-        .and_then(|c| der_parse_u64(c.value));
-
-    // Collect candidate encrypted payloads (PCS v3 OCTET STRINGs starting with 0x03).
-    let mut enc_payloads: Vec<&[u8]> = Vec::new();
-    collect_pcs_v3_payloads(&children, 0, &mut enc_payloads);
-
-    // Determine primary and fallback decryption keys based on signature version:
-    // version != 5 derives the share key with Apple's "MsaeEooevaX fooo 012" label.
-    let share_key = pcs::derive_share_key(&zone_master);
-    let mut decrypted_priv: Option<Vec<u8>> = None;
+fn looks_like_pcs_v3_ciphertext(blob: &[u8]) -> bool {
+    if blob.len() < 4 + pcs::PCS_V3_IV_LEN + pcs::PCS_V3_TAG_LEN
+        || blob[0] != pcs::PCS_V3_VERSION
     {
-        let candidate_keys: [&[u8]; 2] = match sig_version {
-            Some(5) => [&zone_master[..], &share_key[..]],
-            _ => [&share_key[..], &zone_master[..]],
-        };
-        'outer: for payload in enc_payloads {
-            for key in candidate_keys {
-                if let Ok(pt) = pcs::decrypt(key, payload, b"") {
-                    if let Ok((_pubx, zone_ec_priv)) = parse_pcs_private_key(&pt) {
-                        decrypted_priv = Some(zone_ec_priv);
-                        break 'outer;
-                    }
-                }
+        return false;
+    }
+    let id_len = blob[3] as usize;
+    if id_len > 20 || blob.len() < 4 + id_len + pcs::PCS_V3_IV_LEN + pcs::PCS_V3_TAG_LEN {
+        return false;
+    }
+    if parse_rfc6637_blob(blob).is_some() {
+        return false;
+    }
+    // Avoid misclassifying a 33-byte compressed P-256 SEC1 public key (`0x03 || x(32)`).
+    if blob.len() == 33 && p256::point_from_x(&blob[1..33]).is_ok() {
+        return false;
+    }
+    true
+}
+
+/// Collect PCS v3 encrypted attribute payloads from a `ProtectionInfo` outer
+/// `SEQUENCE`, skipping the `SET` (`0x31`) that holds RFC 6637 wrapped keys.
+fn collect_protection_info_pcs_v3_attrs<'a>(
+    items: &[DerItem<'a>],
+    depth: usize,
+    out: &mut Vec<&'a [u8]>,
+) {
+    if depth > 6 {
+        return;
+    }
+    for item in items {
+        if item.tag == 0x31 && depth == 0 {
+            // Skip top-level `wrappedKeys` SET of RFC 6637 recipient entries.
+            continue;
+        }
+        if item.tag == 0x04 && looks_like_pcs_v3_ciphertext(item.value) {
+            out.push(item.value);
+        } else if (item.tag & 0x20) != 0 {
+            if let Ok(sub) = parse_der_children(item.value) {
+                collect_protection_info_pcs_v3_attrs(&sub, depth + 1, out);
             }
         }
     }
-    if let Some(zone_ec_priv) = decrypted_priv {
-        return Ok((zone_master, zone_ec_priv));
-    }
-
-    Err(IMessageError::Crypto(
-        "failed to decrypt zone private key from zone protectionInfo".into(),
-    ))
 }
 
 fn collect_pcs_v3_payloads<'a>(items: &[DerItem<'a>], depth: usize, out: &mut Vec<&'a [u8]>) {
@@ -1137,16 +1668,251 @@ fn collect_pcs_v3_payloads<'a>(items: &[DerItem<'a>], depth: usize, out: &mut Ve
         return;
     }
     for item in items {
-        if item.tag == 0x04
-            && item.value.len() >= 4 + pcs::PCS_V3_IV_LEN + pcs::PCS_V3_TAG_LEN
-            && item.value[0] == pcs::PCS_V3_VERSION
-            && parse_rfc6637_blob(item.value).is_none()
-        {
+        if item.tag == 0x04 && looks_like_pcs_v3_ciphertext(item.value) {
             out.push(item.value);
         } else if item.tag == 0x30 || item.tag == 0x31 || (item.tag & 0x20 != 0) {
             if let Ok(sub) = parse_der_children(item.value) {
                 collect_pcs_v3_payloads(&sub, depth + 1, out);
             }
+        }
+    }
+}
+
+fn is_non_key_attr_label(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "uuid" | "etag" | "keyid" | "key_id" | "id" | "hash" | "sha256" | "signature" | "sig" | "iv" | "salt" | "tag"
+    )
+}
+
+/// Extract 16- or 32-byte symmetric field/master keys from an authenticated
+/// (already GCM-verified) PCS v3 attributes payload (DER `SEQUENCE`/`SET`,
+/// `bplist00`, or raw 16/32-byte buffer), excluding known EC scalars and
+/// public-key coordinates.
+fn extract_symmetric_keys_from_authenticated_attrs(
+    pt: &[u8],
+    excluded_ec_privs: &[Vec<u8>],
+) -> Vec<Vec<u8>> {
+    let mut prioritized: Vec<Vec<u8>> = Vec::new();
+    let mut fallback: Vec<Vec<u8>> = Vec::new();
+
+    // Build exclusion set of EC private scalars and their derived public X coords.
+    let mut excluded: Vec<Vec<u8>> = Vec::new();
+    for d in excluded_ec_privs {
+        excluded.push(d.clone());
+        let px = p256::public_x_from_scalar(d);
+        if px.len() == 32 {
+            excluded.push(px);
+        }
+    }
+    for (px, d) in parse_verified_ec_private_keys(pt) {
+        if !excluded.iter().any(|e| e == &d) {
+            excluded.push(d);
+        }
+        if !excluded.iter().any(|e| e == &px) {
+            excluded.push(px);
+        }
+    }
+
+    let push_key = |target: &mut Vec<Vec<u8>>, k: &[u8]| {
+        if (k.len() == 16 || k.len() == 32)
+            && !k.iter().all(|&b| b == 0)
+            && !excluded.iter().any(|e| e.as_slice() == k)
+            && !target.iter().any(|e| e.as_slice() == k)
+        {
+            target.push(k.to_vec());
+        }
+    };
+
+    if pt.len() == 16 || pt.len() == 32 {
+        push_key(&mut prioritized, pt);
+        return prioritized;
+    }
+
+    if pt.starts_with(b"bplist00") {
+        if let Ok(val) = plist::from_bytes::<plist::Value>(pt) {
+            collect_plist_symmetric_keys(&val, None, 0, &excluded, &mut prioritized, &mut fallback);
+        }
+        if let Ok(expanded) = crate::nsarchive::expand_root(pt) {
+            collect_plist_symmetric_keys(
+                &expanded,
+                None,
+                0,
+                &excluded,
+                &mut prioritized,
+                &mut fallback,
+            );
+        }
+    } else if pt.first().is_some_and(|&b| (b & 0x20) != 0) {
+        let mut cursor = pt;
+        while !cursor.is_empty() {
+            let Ok((item, rest)) = parse_der_tlv(cursor) else {
+                break;
+            };
+            if (item.tag & 0x20) == 0 {
+                break;
+            }
+            let consumed = cursor.len() - rest.len();
+            collect_der_symmetric_keys(
+                &cursor[..consumed],
+                0,
+                &excluded,
+                &mut prioritized,
+                &mut fallback,
+            );
+            cursor = rest;
+        }
+    }
+
+    for k in fallback {
+        if !prioritized.iter().any(|e| e == &k) {
+            prioritized.push(k);
+        }
+    }
+    prioritized
+}
+
+fn collect_plist_symmetric_keys(
+    val: &plist::Value,
+    parent_key: Option<&str>,
+    depth: usize,
+    excluded: &[Vec<u8>],
+    prioritized: &mut Vec<Vec<u8>>,
+    fallback: &mut Vec<Vec<u8>>,
+) {
+    if depth > 10 {
+        return;
+    }
+    let key_hint = parent_key.is_some_and(|k| {
+        let l = k.to_ascii_lowercase();
+        l.contains("key") || l.contains("master") || l.contains("prior") || l.contains("old")
+    });
+    match val {
+        plist::Value::Data(bytes) => {
+            if bytes.len() == 16 || bytes.len() == 32 {
+                if parent_key.is_some_and(is_non_key_attr_label) {
+                    return;
+                }
+                if !bytes.iter().all(|&b| b == 0)
+                    && !excluded.iter().any(|e| e.as_slice() == bytes.as_slice())
+                {
+                    let target = if key_hint { prioritized } else { fallback };
+                    if !target.iter().any(|e| e.as_slice() == bytes.as_slice()) {
+                        target.push(bytes.clone());
+                    }
+                }
+            } else if bytes.starts_with(b"bplist00") {
+                if let Ok(inner) = plist::from_bytes::<plist::Value>(bytes) {
+                    collect_plist_symmetric_keys(
+                        &inner,
+                        parent_key,
+                        depth + 1,
+                        excluded,
+                        prioritized,
+                        fallback,
+                    );
+                }
+            } else if bytes.first().is_some_and(|&b| (b & 0x20) != 0) {
+                collect_der_symmetric_keys(bytes, depth + 1, excluded, prioritized, fallback);
+            }
+        }
+        plist::Value::Array(arr) => {
+            for item in arr {
+                collect_plist_symmetric_keys(item, parent_key, depth + 1, excluded, prioritized, fallback);
+            }
+        }
+        plist::Value::Dictionary(dict) => {
+            for (k, v) in dict {
+                if is_non_key_attr_label(k) {
+                    continue;
+                }
+                collect_plist_symmetric_keys(v, Some(k), depth + 1, excluded, prioritized, fallback);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_der_symmetric_keys(
+    der: &[u8],
+    depth: usize,
+    excluded: &[Vec<u8>],
+    prioritized: &mut Vec<Vec<u8>>,
+    fallback: &mut Vec<Vec<u8>>,
+) {
+    if depth > 12 {
+        return;
+    }
+    let Ok((top, trailing)) = parse_der_tlv(der) else {
+        return;
+    };
+    if !trailing.is_empty() || (top.tag & 0x20) == 0 {
+        return;
+    }
+    let Ok(children) = parse_der_children(top.value) else {
+        return;
+    };
+
+    // Skip SEC1 ECPrivateKey subtrees (SEQUENCE { INTEGER 1, OCTET STRING(31..=32), ... }).
+    if top.tag == 0x30
+        && children.len() >= 2
+        && children[0].tag == 0x02
+        && der_parse_u64(children[0].value) == Some(1)
+        && children[1].tag == 0x04
+        && (children[1].value.len() == 31 || children[1].value.len() == 32)
+    {
+        return;
+    }
+
+    // Check attribute label + value pair: SEQUENCE { UTF8String/IA5String/PrintableString, ... }
+    if top.tag == 0x30
+        && children.len() >= 2
+        && matches!(children[0].tag, 0x0c | 0x13 | 0x16)
+    {
+        if let Ok(label) = std::str::from_utf8(children[0].value) {
+            if is_non_key_attr_label(label) {
+                return;
+            }
+        }
+    }
+
+    // Collect 20-byte key IDs present among sibling OCTET STRINGs to prioritize verified key/key_id pairs.
+    let key_ids_20: Vec<&[u8]> = children
+        .iter()
+        .filter(|c| c.tag == 0x04 && c.value.len() == 20)
+        .map(|c| c.value)
+        .collect();
+
+    for child in &children {
+        if child.tag == 0x04 {
+            let v = child.value;
+            if (v.len() == 16 || v.len() == 32)
+                && !v.iter().all(|&b| b == 0)
+                && !excluded.iter().any(|e| e.as_slice() == v)
+            {
+                let verified_id = !key_ids_20.is_empty() && {
+                    let kid = pcs::key_id(v);
+                    key_ids_20.iter().any(|&id| id == kid.as_slice())
+                };
+                let target = if verified_id {
+                    &mut *prioritized
+                } else {
+                    &mut *fallback
+                };
+                if !target.iter().any(|e| e.as_slice() == v) {
+                    target.push(v.to_vec());
+                }
+            } else if v.starts_with(b"bplist00") {
+                if let Ok(val) = plist::from_bytes::<plist::Value>(v) {
+                    collect_plist_symmetric_keys(&val, None, depth + 1, excluded, prioritized, fallback);
+                }
+            } else if v.first().is_some_and(|&b| (b & 0x20) != 0) {
+                collect_der_symmetric_keys(v, depth + 1, excluded, prioritized, fallback);
+            }
+        } else if (child.tag & 0x20) != 0 {
+            let nested = der_tlv(child.tag, child.value);
+            collect_der_symmetric_keys(&nested, depth + 1, excluded, prioritized, fallback);
         }
     }
 }
@@ -1293,5 +2059,110 @@ mod tests {
 
         // Wrong service key fails
         assert!(unwrap_zone(&zone_pi_v5, &[0x18u8; 32]).is_err());
+    }
+
+    #[test]
+    fn multi_identity_zone_unwraps_non_first_identity_template_and_prior_field_keys() {
+        let svc_priv_1 = [0x11u8; 32];
+        let svc_pub_1 = p256::public_from_scalar(&svc_priv_1);
+        let svc_priv_2 = [0x12u8; 32];
+        let svc_pub_2 = p256::public_from_scalar(&svc_priv_2);
+
+        let zone_master = [0x77u8; 16];
+        let zone_id_1 = [0x21u8; 32];
+        let zone_id_2 = [0x22u8; 32];
+        let zone_id_3 = [0x23u8; 32];
+        let zone_pub_2 = p256::public_from_scalar(&zone_id_2);
+        let zone_pub_3 = p256::public_from_scalar(&zone_id_3);
+
+        // Zone carries 3 valid EC identities across rotations, wrapped to 2 service keys.
+        let zone_pi = wrap_zone_multi(
+            &zone_master,
+            &[&zone_id_1, &zone_id_2, &zone_id_3],
+            &[&svc_pub_1, &svc_pub_2],
+            5,
+        )
+        .unwrap();
+
+        // Unwrapping with the 2nd service key recovers all 3 zone EC identities.
+        let unwrapped = unwrap_zone_with_service_keys(
+            &zone_pi,
+            &[vec![0x99u8; 32], svc_priv_2.to_vec()],
+        )
+        .unwrap();
+        assert_eq!(unwrapped.master_keys, vec![zone_master.to_vec()]);
+        assert_eq!(
+            unwrapped.ec_priv_keys,
+            vec![zone_id_1.to_vec(), zone_id_2.to_vec(), zone_id_3.to_vec()]
+        );
+
+        // Record template is encrypted to the 2nd identity (NOT the first!) and
+        // stores two prior generation field keys inside authenticated attributes.
+        let prior_key_gen0 = [0xA0u8; 16];
+        let prior_key_gen1 = [0xA1u8; 32];
+        let current_key_gen2 = [0xA2u8; 16];
+
+        for sig_ver in [4u8, 5u8] {
+            let tpl_der = wrap_record_template(
+                &current_key_gen2,
+                &[&prior_key_gen1, &prior_key_gen0],
+                &zone_pub_2,
+                sig_ver,
+            )
+            .unwrap();
+
+            // Single first-identity unwrap MUST fail (proving template targets identity #2).
+            assert!(unwrap_record(&tpl_der, &zone_id_1).is_err());
+
+            // Multi-identity template unwrap succeeds and recovers current + both prior keys.
+            let tpl = unwrapped.unwrap_record_template(&tpl_der).unwrap();
+            assert_eq!(tpl.master_key, current_key_gen2);
+            assert_eq!(
+                tpl.prior_keys,
+                vec![prior_key_gen1.to_vec(), prior_key_gen0.to_vec()]
+            );
+
+            // Tampering with the authenticated template attributes GCM tag MUST fail closed.
+            let mut tampered = tpl_der.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0x01;
+            assert!(unwrapped.unwrap_record_template(&tampered).is_err());
+        }
+
+        // Template carrying bplist00 authenticated attributes also extracts prior keys.
+        let mut attr_dict = plist::Dictionary::new();
+        attr_dict.insert(
+            "oldMasterKeys".into(),
+            plist::Value::Array(vec![
+                plist::Value::Data(prior_key_gen0.to_vec()),
+                plist::Value::Data(prior_key_gen1.to_vec()),
+            ]),
+        );
+        let mut attr_bplist = Vec::new();
+        plist::to_writer_binary(&mut attr_bplist, &plist::Value::Dictionary(attr_dict)).unwrap();
+        let (eph_pub, wrapped) = rfc6637_wrap(&current_key_gen2, &zone_pub_3).unwrap();
+        let rfc_blob = encode_rfc6637_blob(&eph_pub, &wrapped);
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&der_integer_u64(1));
+        entry.extend_from_slice(&der_tlv(0x04, &[0x55u8; 20]));
+        entry.extend_from_slice(&der_tlv(0x04, &rfc_blob));
+        let enc_bplist = pcs::encrypt(&current_key_gen2, &attr_bplist, b"").unwrap();
+        let mut bplist_tpl = Vec::new();
+        bplist_tpl.extend_from_slice(&der_integer_u64(5));
+        bplist_tpl.extend_from_slice(&der_tlv(0x31, &der_tlv(0x30, &entry)));
+        bplist_tpl.extend_from_slice(&der_tlv(0x04, &enc_bplist));
+        let bplist_tpl_der = der_tlv(0x30, &bplist_tpl);
+
+        let tpl_bp = unwrapped.unwrap_record_template(&bplist_tpl_der).unwrap();
+        assert_eq!(tpl_bp.master_key, current_key_gen2);
+        assert_eq!(
+            tpl_bp.prior_keys,
+            vec![prior_key_gen0.to_vec(), prior_key_gen1.to_vec()]
+        );
+
+        // Unknown identity template fails closed.
+        let unknown_pub = p256::public_from_scalar(&[0x66u8; 32]);
+        let unknown_tpl = wrap_record(&current_key_gen2, &unknown_pub).unwrap();
+        assert!(unwrapped.unwrap_record_template(&unknown_tpl).is_err());
     }
 }

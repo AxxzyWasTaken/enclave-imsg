@@ -87,9 +87,241 @@ pub struct ZoneSyncResult {
     pub next_token: Option<Vec<u8>>,
 }
 
+/// Unwrapped PCS key context for decrypting records in a single CloudKit zone
+/// across one or more PCS key rotations.
+#[derive(Clone, Debug)]
+pub struct ZoneDecryptionContext {
+    pub zone_name: String,
+    pub zone_keys: crate::pcs_zone::UnwrappedZone,
+    pub record_template: Option<crate::pcs_zone::UnwrappedRecordTemplate>,
+}
+
+impl ZoneDecryptionContext {
+    /// Candidate field decryption keys at the zone level (template current key,
+    /// template prior field keys, then zone master keys).
+    pub fn zone_field_keys(&self) -> Vec<Vec<u8>> {
+        self.zone_keys
+            .candidate_field_keys(None, self.record_template.as_ref())
+    }
+}
+
+/// Parse all valid P-256 PCS service private scalars from raw key bytes
+/// (`pcs_messages3.bin`, DER `PCSIdentity`, or `bplist00` bundle).
+pub fn parse_service_private_keys(pcs_key_bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut keys: Vec<Vec<u8>> = crate::pcs_zone::parse_all_pcs_private_keys(pcs_key_bytes)
+        .into_iter()
+        .map(|(_pubx, priv_d)| priv_d)
+        .collect();
+    if keys.is_empty() {
+        let (_pubx, priv_d) = crate::pcs_zone::parse_pcs_private_key(pcs_key_bytes)?;
+        keys.push(priv_d);
+    }
+    Ok(keys)
+}
+
+/// Unwrap a CloudKit zone's `protection_info` and optional `record_protection_info`
+/// template against all candidate PCS service keys.
+///
+/// Fails closed if `zone.protection_info` cannot be unwrapped OR if a present
+/// `zone.record_protection_info` template fails to unwrap under all valid zone
+/// identities or fails PCS v3 authentication on its encrypted attributes.
+pub fn unwrap_zone_context(
+    zone: &crate::cloudkit_proto::Zone,
+    zone_name: &str,
+    service_privs: &[Vec<u8>],
+) -> Result<ZoneDecryptionContext> {
+    let zone_pi = zone
+        .protection_info
+        .as_ref()
+        .and_then(|p| p.protection_info.as_deref())
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| {
+            IMessageError::CloudKit(format!("zone {} has no protection info", zone_name))
+        })?;
+    let zone_keys = crate::pcs_zone::unwrap_zone_with_service_keys(zone_pi, service_privs)?;
+    if std::env::var("KC_DEBUG_KEYS").is_ok() {
+        log::debug!(
+            "zone {} master_keys={} ec_identities={} primary_key_id={}",
+            zone_name,
+            zone_keys.master_keys.len(),
+            zone_keys.ec_priv_keys.len(),
+            hex::encode(crate::pcs::key_id(zone_keys.primary_master_key()))
+        );
+    }
+
+    // Fail closed when `record_protection_info` is present but unwrappable:
+    // never silently coerce template unwrap errors to `None`.
+    let record_template = match zone
+        .record_protection_info
+        .as_ref()
+        .and_then(|p| p.protection_info.as_deref())
+        .filter(|b| !b.is_empty())
+    {
+        Some(template_der) => {
+            let tpl = zone_keys.unwrap_record_template(template_der).map_err(|e| {
+                IMessageError::Crypto(format!(
+                    "zone {} record_protection_info template unwrap failed: {}",
+                    zone_name, e
+                ))
+            })?;
+            if std::env::var("KC_DEBUG_KEYS").is_ok() {
+                log::debug!(
+                    "zone {} template_key_id={} prior_keys={}",
+                    zone_name,
+                    hex::encode(crate::pcs::key_id(&tpl.master_key)),
+                    tpl.prior_keys.len()
+                );
+            }
+            Some(tpl)
+        }
+        None => {
+            if std::env::var("KC_DEBUG_KEYS").is_ok() {
+                log::debug!("zone {} record_template: NONE", zone_name);
+            }
+            None
+        }
+    };
+
+    Ok(ZoneDecryptionContext {
+        zone_name: zone_name.to_string(),
+        zone_keys,
+        record_template,
+    })
+}
+
+fn extract_unencrypted_field(
+    value: &crate::cloudkit_proto::record::field::Value,
+) -> UnencryptedFieldValue {
+    if value.asset_value.is_some() || value.package_value.is_some() {
+        return UnencryptedFieldValue::Asset;
+    }
+    if let Some(s) = &value.string_value {
+        UnencryptedFieldValue::String(s.clone())
+    } else if !value.list_values.is_empty() {
+        let items: Vec<String> = value
+            .list_values
+            .iter()
+            .filter_map(|lv| lv.string_value.clone())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if !items.is_empty() {
+            UnencryptedFieldValue::StringList(items)
+        } else {
+            UnencryptedFieldValue::Other
+        }
+    } else if let Some(b) = &value.bytes_value {
+        UnencryptedFieldValue::Bytes(b.clone())
+    } else if let Some(i) = value.signed_value {
+        UnencryptedFieldValue::Int64(i)
+    } else if let Some(d) = value.double_value {
+        UnencryptedFieldValue::Double(d)
+    } else {
+        UnencryptedFieldValue::Other
+    }
+}
+
+/// Strictly decrypt one CloudKit `Record` using all valid zone EC identities,
+/// per-record `protection_info`, zone record template (including prior field
+/// keys across PCS rotations), and zone master keys.
+///
+/// Fails closed if:
+/// - a present per-record `protection_info` fails to unwrap against all valid
+///   zone identities or fails authenticated-attribute verification, OR
+/// - any `is_encrypted == Some(true)` field with ciphertext bytes fails PCS v3
+///   GCM authentication against every candidate key.
+pub fn decrypt_record_fields_strict(
+    record: &crate::cloudkit_proto::Record,
+    zone_name: &str,
+    zone_keys: &crate::pcs_zone::UnwrappedZone,
+    record_template: Option<&crate::pcs_zone::UnwrappedRecordTemplate>,
+) -> Result<DecryptedRecord> {
+    let name = record
+        .record_identifier
+        .as_ref()
+        .and_then(|ri| ri.value.as_ref())
+        .and_then(|v| v.name.clone())
+        .unwrap_or_default();
+    let record_type = record
+        .r#type
+        .as_ref()
+        .and_then(|t| t.name.clone())
+        .unwrap_or_default();
+
+    let per_record_template = match record
+        .protection_info
+        .as_ref()
+        .and_then(|p| p.protection_info.as_deref())
+        .filter(|b| !b.is_empty())
+    {
+        Some(der) => Some(zone_keys.unwrap_record_template(der).map_err(|e| {
+            IMessageError::Crypto(format!(
+                "zone {} record {} protection_info unwrap failed: {}",
+                zone_name, name, e
+            ))
+        })?),
+        None => None,
+    };
+
+    let candidate_keys =
+        zone_keys.candidate_field_keys(per_record_template.as_ref(), record_template);
+
+    let mut fields = Vec::new();
+    let mut unencrypted_fields = Vec::new();
+    for field in &record.record_field {
+        let field_name = field
+            .identifier
+            .as_ref()
+            .and_then(|i| i.name.clone())
+            .unwrap_or_default();
+        let Some(value) = &field.value else { continue };
+        if value.asset_value.is_some() || value.package_value.is_some() {
+            unencrypted_fields.push((field_name, UnencryptedFieldValue::Asset));
+            continue;
+        }
+        if value.is_encrypted != Some(true) {
+            unencrypted_fields.push((field_name, extract_unencrypted_field(value)));
+            continue;
+        }
+        let Some(ct) = &value.bytes_value else { continue };
+        let faad = format!("{}-{}-{}", zone_name, name, field_name);
+        let pt = crate::pcs::decrypt_with_keys(&candidate_keys, ct, faad.as_bytes()).map_err(
+            |e| {
+                IMessageError::Crypto(format!(
+                    "zone {} record {} field {} PCS decrypt failed: {}",
+                    zone_name, name, field_name, e
+                ))
+            },
+        )?;
+        fields.push((field_name, pt));
+    }
+
+    Ok(DecryptedRecord {
+        record_name: name,
+        record_type,
+        fields,
+        unencrypted_fields,
+    })
+}
+
+/// Strictly decrypt one CloudKit `Record` using an unwrapped [`ZoneDecryptionContext`].
+pub fn decrypt_record_fields_with_context(
+    record: &crate::cloudkit_proto::Record,
+    ctx: &ZoneDecryptionContext,
+) -> Result<DecryptedRecord> {
+    decrypt_record_fields_strict(
+        record,
+        &ctx.zone_name,
+        &ctx.zone_keys,
+        ctx.record_template.as_ref(),
+    )
+}
+
 /// Decrypt one CloudKit `Record` offline given its `zone_name`, `zone_master`,
 /// `zone_ec_priv`, and optional zone-level `zone_record_key`. Preserves both
 /// decrypted PCS fields and unencrypted fields.
+///
+/// For multi-generation PCS zones and fail-closed decryption error handling,
+/// prefer [`decrypt_record_fields_strict`] or [`decrypt_record_fields_with_context`].
 pub fn decrypt_record_fields(
     record: &crate::cloudkit_proto::Record,
     zone_name: &str,
@@ -108,16 +340,29 @@ pub fn decrypt_record_fields(
         .as_ref()
         .and_then(|t| t.name.clone())
         .unwrap_or_default();
-    let record_key = record
+
+    let mut candidate_keys: Vec<Vec<u8>> = Vec::new();
+    let mut push_key = |k: &[u8]| {
+        if !k.is_empty() && !candidate_keys.iter().any(|existing| existing.as_slice() == k) {
+            candidate_keys.push(k.to_vec());
+        }
+    };
+    if let Some(der) = record
         .protection_info
         .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .and_then(|der| crate::pcs_zone::unwrap_record(&der, zone_ec_priv).ok());
-    let key: &[u8] = match (&record_key, zone_record_key) {
-        (Some(k), _) => k,
-        (None, Some(k)) => k,
-        (None, None) => zone_master,
-    };
+        .and_then(|p| p.protection_info.as_deref())
+        .filter(|b| !b.is_empty())
+    {
+        if let Ok(tpl) = crate::pcs_zone::unwrap_record_template(der, &[zone_ec_priv.to_vec()]) {
+            for k in tpl.all_keys() {
+                push_key(&k);
+            }
+        }
+    }
+    if let Some(rk) = zone_record_key {
+        push_key(rk);
+    }
+    push_key(zone_master);
 
     let mut fields = Vec::new();
     let mut unencrypted_fields = Vec::new();
@@ -133,35 +378,12 @@ pub fn decrypt_record_fields(
             continue;
         }
         if value.is_encrypted != Some(true) {
-            let uv = if let Some(s) = &value.string_value {
-                UnencryptedFieldValue::String(s.clone())
-            } else if !value.list_values.is_empty() {
-                let items: Vec<String> = value
-                    .list_values
-                    .iter()
-                    .filter_map(|lv| lv.string_value.clone())
-                    .filter(|s| !s.trim().is_empty())
-                    .collect();
-                if !items.is_empty() {
-                    UnencryptedFieldValue::StringList(items)
-                } else {
-                    UnencryptedFieldValue::Other
-                }
-            } else if let Some(b) = &value.bytes_value {
-                UnencryptedFieldValue::Bytes(b.clone())
-            } else if let Some(i) = value.signed_value {
-                UnencryptedFieldValue::Int64(i)
-            } else if let Some(d) = value.double_value {
-                UnencryptedFieldValue::Double(d)
-            } else {
-                UnencryptedFieldValue::Other
-            };
-            unencrypted_fields.push((field_name, uv));
+            unencrypted_fields.push((field_name, extract_unencrypted_field(value)));
             continue;
         }
         let Some(ct) = &value.bytes_value else { continue };
         let faad = format!("{}-{}-{}", zone_name, name, field_name);
-        match crate::pcs::decrypt(key, ct, faad.as_bytes()) {
+        match crate::pcs::decrypt_with_keys(&candidate_keys, ct, faad.as_bytes()) {
             Ok(pt) => fields.push((field_name, pt)),
             Err(e) => log::debug!("{} field {}: {}", name, field_name, e),
         }
@@ -264,41 +486,60 @@ pub fn decrypt_zone_records(
     Ok(decrypt_zone_records_since(ck, service_priv, zone_name, owner_id, None, anisette)?.records)
 }
 
-/// Incremental zone sync: resumes from `since_token` (or starts from scratch
-/// when `None`), returning decrypted records, deleted record tombstones, and
-/// the final server change token for persistence.
-pub fn decrypt_zone_records_since(
+/// Decrypt every record in one [`crate::cloudkit::RetrieveChangesPage`] strictly
+/// before applying any mutations or advancing `store`'s sync cursor.
+///
+/// If ANY record on the page fails PCS unwrap or field authentication, returns
+/// `Err(...)` without calling `on_record` and WITHOUT advancing the sync cursor,
+/// so future incremental syncs can recover instead of permanently skipping history.
+pub fn apply_zone_changes_page<F>(
+    ctx: &ZoneDecryptionContext,
+    page: &crate::cloudkit::RetrieveChangesPage,
+    store: &mut LocalStore,
+    persist_token: bool,
+    mut on_record: F,
+) -> Result<usize>
+where
+    F: FnMut(&DecryptedRecord, &mut LocalStore),
+{
+    let mut decrypted_records = Vec::with_capacity(page.changes.len());
+    for change in &page.changes {
+        let Some(rec) = &change.record else { continue };
+        let decrypted = decrypt_record_fields_with_context(rec, ctx)?;
+        decrypted_records.push(decrypted);
+    }
+
+    let count = decrypted_records.len();
+    for rec in &decrypted_records {
+        on_record(rec, store);
+    }
+
+    if persist_token {
+        if let Some(tok) = page.continuation_token.as_deref().filter(|t| !t.is_empty()) {
+            store.set_sync_token(&ctx.zone_name, tok);
+        }
+    }
+    Ok(count)
+}
+
+/// Incremental zone sync using one or more PCS service private keys: resumes
+/// from `since_token` (or starts from scratch when `None`), returning decrypted
+/// records, deleted record tombstones, and the final server change token for
+/// persistence.
+///
+/// Fails closed if zone/template unwrap fails or any record on a page fails PCS
+/// decryption, so callers never receive an advanced `next_token` past unreadable
+/// records.
+pub fn decrypt_zone_records_since_with_service_keys(
     ck: &crate::cloudkit::CloudKitClient,
-    service_priv: &[u8],
+    service_privs: &[Vec<u8>],
     zone_name: &str,
     owner_id: &str,
     since_token: Option<&[u8]>,
     anisette: &mut dyn crate::anisette::AnisetteProvider,
 ) -> Result<ZoneSyncResult> {
     let zone = ck.fetch_zone(anisette, zone_name, owner_id)?;
-    let zone_pi = zone
-        .protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .ok_or_else(|| IMessageError::CloudKit(format!("zone {} has no protection info", zone_name)))?;
-    let (zone_master, zone_ec_priv) = crate::pcs_zone::unwrap_zone(&zone_pi, service_priv)?;
-    if std::env::var("KC_DEBUG_KEYS").is_ok() {
-        log::debug!("zone {} master=<redacted> key_id={}", zone_name,
-            hex::encode(crate::pcs::key_id(&zone_master)));
-    }
-    // messages records carry no per-record protection_info; the zone carries a
-    // record_protection_info template instead (per-zone record key)
-    let zone_record_key: Option<Vec<u8>> = zone
-        .record_protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .and_then(|der| crate::pcs_zone::unwrap_record(&der, &zone_ec_priv).ok());
-    if std::env::var("KC_DEBUG_KEYS").is_ok() {
-        match &zone_record_key {
-            Some(k) => log::debug!("zone {} record_key id={}", zone_name, hex::encode(crate::pcs::key_id(k))),
-            None => log::debug!("zone {} record_key: NONE", zone_name),
-        }
-    }
+    let ctx = unwrap_zone_context(&zone, zone_name, service_privs)?;
 
     // page record/sync until no continuation token (KC_MAX_RECORDS caps the
     // walk for huge zones)
@@ -309,7 +550,7 @@ pub fn decrypt_zone_records_since(
     // Cap the page walk as well as the record count: a corrupt or huge
     // zone must not loop forever.
     const MAX_PAGES: usize = 10_000;
-    let mut records = Vec::new();
+    let mut out = Vec::new();
     let mut deleted_record_names = Vec::new();
     let mut token: Option<Vec<u8>> = since_token.map(|t| t.to_vec());
     for _ in 0..MAX_PAGES {
@@ -321,17 +562,26 @@ pub fn decrypt_zone_records_since(
             500,
             None,
         )?;
+        let mut page_records = Vec::new();
+        let mut page_deleted = Vec::new();
         for change in &page.changes {
             if let Some(rec) = &change.record {
-                records.push(rec.clone());
+                page_records.push(decrypt_record_fields_with_context(rec, &ctx)?);
             } else if !change.record_id.is_empty() && change.change_type != 0 {
-                deleted_record_names.push(change.record_id.clone());
+                page_deleted.push(change.record_id.clone());
             }
         }
-        if records.len() >= max_records {
-            records.truncate(max_records);
+        let truncated_mid_page = out.len().saturating_add(page_records.len()) > max_records;
+        if truncated_mid_page {
+            let take = max_records.saturating_sub(out.len());
+            out.extend(page_records.into_iter().take(take));
+            // Do NOT advance `token` past a truncated page so remaining records
+            // on this page are not permanently skipped.
             break;
         }
+        out.extend(page_records);
+        deleted_record_names.extend(page_deleted);
+
         let more_coming = match page.status {
             1 => true,
             3 => false,
@@ -343,34 +593,43 @@ pub fn decrypt_zone_records_since(
         } else {
             break;
         }
-        if !more_coming || unchanged {
+        if !more_coming || unchanged || out.len() >= max_records {
             break;
         }
     }
     log::info!(
         "zone {}: {} records, {} tombstones via record/sync",
         zone_name,
-        records.len(),
+        out.len(),
         deleted_record_names.len()
     );
 
-    let out: Vec<DecryptedRecord> = records
-        .iter()
-        .map(|record| {
-            decrypt_record_fields(
-                record,
-                zone_name,
-                &zone_master,
-                &zone_ec_priv,
-                zone_record_key.as_deref(),
-            )
-        })
-        .collect();
     Ok(ZoneSyncResult {
         records: out,
         deleted_record_names,
         next_token: token,
     })
+}
+
+/// Incremental zone sync: resumes from `since_token` (or starts from scratch
+/// when `None`), returning decrypted records, deleted record tombstones, and
+/// the final server change token for persistence.
+pub fn decrypt_zone_records_since(
+    ck: &crate::cloudkit::CloudKitClient,
+    service_priv: &[u8],
+    zone_name: &str,
+    owner_id: &str,
+    since_token: Option<&[u8]>,
+    anisette: &mut dyn crate::anisette::AnisetteProvider,
+) -> Result<ZoneSyncResult> {
+    decrypt_zone_records_since_with_service_keys(
+        ck,
+        &[service_priv.to_vec()],
+        zone_name,
+        owner_id,
+        since_token,
+        anisette,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -541,41 +800,31 @@ fn combined_record_fields(rec: &DecryptedRecord) -> Vec<(String, Vec<u8>)> {
     all
 }
 
+/// Returns `true` when `s` looks like an opaque CloudKit hex record identifier
+/// (16+ raw hexadecimal characters with no handle URI prefix, `@`, `+`, or `-`).
+fn is_opaque_hex_record_id(s: &str) -> bool {
+    let t = s.trim();
+    t.len() >= 16 && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Project one decrypted `chatManateeZone` / `chat1ManateeZone` record into
 /// [`LocalStore`], updating display names, participants, group IDs, and
 /// `chat_id_aliases` so subsequent `messageManateeZone` records map into the
 /// exact same conversation.
+///
+/// Rejects empty or undecoded records that carry no usable chat identifier or
+/// metadata, preventing opaque hex CloudKit record IDs from being imported as
+/// blank conversations.
 pub fn project_chat_record_into_store(
     rec: &DecryptedRecord,
     store: &mut LocalStore,
     chat_id_aliases: &mut HashMap<String, String>,
 ) -> Option<String> {
     let all_fields = combined_record_fields(rec);
-    let parsed = crate::msgtext::decode_chat_record(&rec.record_name, &all_fields).ok()?;
-
-    let is_group_guid = parsed
-        .guid
-        .as_deref()
-        .is_some_and(|g| g.contains(";+;"));
-    let raw_primary = if is_group_guid {
-        parsed
-            .group_id
-            .as_deref()
-            .or(parsed.chat_identifier.as_deref())
-            .or(parsed.guid.as_deref())
-            .unwrap_or(&rec.record_name)
-    } else {
-        parsed
-            .chat_identifier
-            .as_deref()
-            .or(parsed.guid.as_deref())
-            .or(parsed.group_id.as_deref())
-            .unwrap_or(&rec.record_name)
-    };
-    let canonical_id = canonical_cloud_chat_id(raw_primary);
-    if canonical_id.is_empty() {
+    if all_fields.is_empty() {
         return None;
     }
+    let parsed = crate::msgtext::decode_chat_record(&rec.record_name, &all_fields).ok()?;
 
     let mut participants: Vec<String> = parsed
         .participants
@@ -583,7 +832,51 @@ pub fn project_chat_record_into_store(
         .map(|p| normalize_cloud_handle(p))
         .filter(|p| !p.is_empty())
         .collect();
-    if !is_group_guid && participants.is_empty() && (canonical_id.starts_with("mailto:") || canonical_id.starts_with("tel:")) {
+
+    let is_group_guid = parsed
+        .guid
+        .as_deref()
+        .is_some_and(|g| g.contains(";+;"));
+    let explicit_primary = if is_group_guid {
+        parsed
+            .group_id
+            .as_deref()
+            .or(parsed.chat_identifier.as_deref())
+            .or(parsed.guid.as_deref())
+    } else {
+        parsed
+            .chat_identifier
+            .as_deref()
+            .or(parsed.guid.as_deref())
+            .or(parsed.group_id.as_deref())
+    };
+
+    let has_metadata = parsed.display_name.is_some() || !participants.is_empty();
+    let canonical_id = match explicit_primary {
+        Some(raw) => canonical_cloud_chat_id(raw),
+        None if !is_group_guid && participants.len() == 1 => participants[0].clone(),
+        None if has_metadata && !is_opaque_hex_record_id(&rec.record_name) => {
+            canonical_cloud_chat_id(&rec.record_name)
+        }
+        None => return None,
+    };
+    if canonical_id.is_empty() {
+        return None;
+    }
+    // Never import an opaque hex record ID with no usable metadata (display name,
+    // participants, structured guid, or explicit group ID).
+    if is_opaque_hex_record_id(&canonical_id)
+        && !has_metadata
+        && parsed.guid.is_none()
+        && parsed.group_id.is_none()
+    {
+        return None;
+    }
+
+    if !is_group_guid
+        && participants.is_empty()
+        && (canonical_id.starts_with("mailto:") || canonical_id.starts_with("tel:"))
+    {
         participants.push(canonical_id.clone());
     }
 
@@ -1034,7 +1327,8 @@ pub fn project_message_record_into_store(
 /// Sync `attachmentManateeZone` records into `store`'s CloudKit attachment index.
 /// When `newest_first_pages` is `Some(n)`, fetches the newest `n` pages (500/page)
 /// without overwriting the incremental continuation token; otherwise performs a full
-/// incremental sync and persists the continuation token.
+/// incremental sync and persists the continuation token only after every record on
+/// a page decrypts cleanly.
 pub fn sync_attachments_from_icloud<F>(
     ck: &crate::cloudkit::CloudKitClient,
     pcs_key_bytes: &[u8],
@@ -1046,22 +1340,10 @@ pub fn sync_attachments_from_icloud<F>(
 where
     F: FnMut(usize, &str),
 {
-    let (_pubx, svc_priv) = crate::pcs_zone::parse_pcs_private_key(pcs_key_bytes)?;
+    let svc_privs = parse_service_private_keys(pcs_key_bytes)?;
     let owner = ck.owner_id();
     let att_zone = ck.fetch_zone(anisette, ATTACHMENT_MANATEE_ZONE, &owner)?;
-    let zone_pi = att_zone
-        .protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .ok_or_else(|| {
-            IMessageError::CloudKit("attachmentManateeZone has no protection info".into())
-        })?;
-    let (zone_master, zone_ec_priv) = crate::pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
-    let zone_record_key: Option<Vec<u8>> = att_zone
-        .record_protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .and_then(|der| crate::pcs_zone::unwrap_record(&der, &zone_ec_priv).ok());
+    let ctx = unwrap_zone_context(&att_zone, ATTACHMENT_MANATEE_ZONE, &svc_privs)?;
 
     let (max_pages, newest_first, persist_token) = match newest_first_pages {
         Some(n) => (n, Some(true), false),
@@ -1088,24 +1370,13 @@ where
             3 => false,
             _ => !page.changes.is_empty(),
         };
-        for change in &page.changes {
-            let Some(rec) = &change.record else { continue };
-            let decrypted = decrypt_record_fields(
-                rec,
-                ATTACHMENT_MANATEE_ZONE,
-                &zone_master,
-                &zone_ec_priv,
-                zone_record_key.as_deref(),
-            );
-            if project_attachment_record_into_store(&decrypted, store).is_some() {
+        apply_zone_changes_page(&ctx, &page, store, persist_token, |decrypted, st| {
+            if project_attachment_record_into_store(decrypted, st).is_some() {
                 indexed += 1;
             }
-        }
+        })?;
         let unchanged = page.continuation_token.as_deref() == token.as_deref();
         if let Some(t) = page.continuation_token.filter(|t| !t.is_empty()) {
-            if persist_token {
-                store.set_sync_token(ATTACHMENT_MANATEE_ZONE, &t);
-            }
             token = Some(t);
         } else {
             break;
@@ -1144,8 +1415,8 @@ pub fn project_message_update_record_into_store(
 }
 
 /// Best-effort sync of `messageUpdateZone` to apply historical message edits and
-/// unsends onto [`LocalStore`]. Never fails overall sync if the zone is empty or
-/// unavailable.
+/// unsends onto [`LocalStore`]. Never advances the sync cursor when a page fails
+/// PCS decryption.
 pub fn sync_message_updates_from_icloud(
     ck: &crate::cloudkit::CloudKitClient,
     pcs_key_bytes: &[u8],
@@ -1153,22 +1424,10 @@ pub fn sync_message_updates_from_icloud(
     anisette: &mut dyn crate::anisette::AnisetteProvider,
     max_pages: Option<usize>,
 ) -> Result<usize> {
-    let (_pubx, svc_priv) = crate::pcs_zone::parse_pcs_private_key(pcs_key_bytes)?;
+    let svc_privs = parse_service_private_keys(pcs_key_bytes)?;
     let owner = ck.owner_id();
     let upd_zone = ck.fetch_zone(anisette, MESSAGE_UPDATE_ZONE, &owner)?;
-    let zone_pi = upd_zone
-        .protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .ok_or_else(|| {
-            IMessageError::CloudKit("messageUpdateZone has no protection info".into())
-        })?;
-    let (zone_master, zone_ec_priv) = crate::pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
-    let zone_record_key: Option<Vec<u8>> = upd_zone
-        .record_protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .and_then(|der| crate::pcs_zone::unwrap_record(&der, &zone_ec_priv).ok());
+    let ctx = unwrap_zone_context(&upd_zone, MESSAGE_UPDATE_ZONE, &svc_privs)?;
 
     let (pages_limit, newest_first, persist_token) = match max_pages {
         Some(n) => (n, Some(true), false),
@@ -1194,24 +1453,13 @@ pub fn sync_message_updates_from_icloud(
             3 => false,
             _ => !page.changes.is_empty(),
         };
-        for change in &page.changes {
-            let Some(rec) = &change.record else { continue };
-            let decrypted = decrypt_record_fields(
-                rec,
-                MESSAGE_UPDATE_ZONE,
-                &zone_master,
-                &zone_ec_priv,
-                zone_record_key.as_deref(),
-            );
-            if project_message_update_record_into_store(&decrypted, store) {
+        apply_zone_changes_page(&ctx, &page, store, persist_token, |decrypted, st| {
+            if project_message_update_record_into_store(decrypted, st) {
                 applied += 1;
             }
-        }
+        })?;
         let unchanged = page.continuation_token.as_deref() == token.as_deref();
         if let Some(t) = page.continuation_token.filter(|t| !t.is_empty()) {
-            if persist_token {
-                store.set_sync_token(MESSAGE_UPDATE_ZONE, &t);
-            }
             token = Some(t);
         } else {
             break;
@@ -1240,7 +1488,7 @@ pub fn sync_recent_messages_fast<F>(
 where
     F: FnMut(usize, bool, &str),
 {
-    let (_pubx, svc_priv) = crate::pcs_zone::parse_pcs_private_key(pcs_key_bytes)?;
+    let svc_privs = parse_service_private_keys(pcs_key_bytes)?;
     let owner = ck.owner_id();
     let mut summary = MessagesCloudSyncSummary::default();
     let mut touched_set: HashSet<String> = HashSet::new();
@@ -1248,30 +1496,20 @@ where
 
     // 1. Index newest attachments FIRST so messages resolve photos immediately.
     on_progress(0, true, "Indexing recent iCloud photos & attachments...");
-    let _ = sync_attachments_from_icloud(
+    if let Err(err) = sync_attachments_from_icloud(
         ck,
         pcs_key_bytes,
         store,
         anisette,
         Some(max_att_pages),
         |n, status| on_progress(n, true, status),
-    );
+    ) {
+        log::debug!("attachmentManateeZone fast sync skipped: {err}");
+    }
 
     // 2. Pull newest `messageManateeZone` pages (`newest_first = Some(true)`).
     let msg_zone = ck.fetch_zone(anisette, MESSAGE_MANATEE_ZONE, &owner)?;
-    let zone_pi = msg_zone
-        .protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .ok_or_else(|| {
-            IMessageError::CloudKit("messageManateeZone has no protection info".into())
-        })?;
-    let (zone_master, zone_ec_priv) = crate::pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
-    let zone_record_key: Option<Vec<u8>> = msg_zone
-        .record_protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .and_then(|der| crate::pcs_zone::unwrap_record(&der, &zone_ec_priv).ok());
+    let ctx = unwrap_zone_context(&msg_zone, MESSAGE_MANATEE_ZONE, &svc_privs)?;
 
     let mut token: Option<Vec<u8>> = None;
     for _ in 0..max_msg_pages {
@@ -1288,18 +1526,10 @@ where
             3 => false,
             _ => !page.changes.is_empty(),
         };
-        for change in &page.changes {
-            let Some(rec) = &change.record else { continue };
-            let decrypted = decrypt_record_fields(
-                rec,
-                MESSAGE_MANATEE_ZONE,
-                &zone_master,
-                &zone_ec_priv,
-                zone_record_key.as_deref(),
-            );
+        apply_zone_changes_page(&ctx, &page, store, false, |decrypted, st| {
             if let Some((stored, is_new)) = project_message_record_into_store(
-                &decrypted,
-                store,
+                decrypted,
+                st,
                 &chat_id_aliases,
                 self_handle,
             ) {
@@ -1310,7 +1540,7 @@ where
                 }
                 summary.messages.push(stored);
             }
-        }
+        })?;
         let unchanged = page.continuation_token.as_deref() == token.as_deref();
         if let Some(t) = page.continuation_token.filter(|t| !t.is_empty()) {
             token = Some(t);
@@ -1353,7 +1583,8 @@ where
 /// 2. Pulls `chatManateeZone` + `chat1ManateeZone` for display names,
 ///    participants, and group IDs into `store`.
 /// 3. Pulls `messageManateeZone` page by page, persisting the server change
-///    token after each page and invoking `on_progress(total, running, status)`.
+///    token ONLY after every record on the page decrypts cleanly and invoking
+///    `on_progress(total, running, status)`.
 pub fn sync_messages_from_icloud<F>(
     ck: &crate::cloudkit::CloudKitClient,
     pcs_key_bytes: &[u8],
@@ -1365,7 +1596,7 @@ pub fn sync_messages_from_icloud<F>(
 where
     F: FnMut(usize, bool, &str),
 {
-    let (_pubx, svc_priv) = crate::pcs_zone::parse_pcs_private_key(pcs_key_bytes)?;
+    let svc_privs = parse_service_private_keys(pcs_key_bytes)?;
     let owner = ck.owner_id();
 
     let mut summary = MessagesCloudSyncSummary::default();
@@ -1374,17 +1605,35 @@ where
 
     // 0. Sync `attachmentManateeZone` incrementally so photos/videos link cleanly.
     on_progress(0, true, "Syncing iCloud attachment index...");
-    let _ = sync_attachments_from_icloud(ck, pcs_key_bytes, store, anisette, None, |n, status| {
-        on_progress(n, true, status);
-    });
+    if let Err(err) = sync_attachments_from_icloud(
+        ck,
+        pcs_key_bytes,
+        store,
+        anisette,
+        None,
+        |n, status| {
+            on_progress(n, true, status);
+        },
+    ) {
+        log::debug!("attachmentManateeZone sync skipped (cursor preserved): {err}");
+    }
 
     // 1. Sync chat metadata from ALL chat zones (`chatManateeZone` + `chat1ManateeZone`).
     on_progress(0, true, "Syncing iCloud conversation list...");
+    let mut any_chat_zone_ok = false;
+    let mut chat_crypto_err: Option<IMessageError> = None;
     for &chat_zone in CHAT_MANATEE_ZONES {
         let since = store.sync_token(chat_zone);
-        match decrypt_zone_records_since(ck, &svc_priv, chat_zone, &owner, since.as_deref(), anisette)
-        {
+        match decrypt_zone_records_since_with_service_keys(
+            ck,
+            &svc_privs,
+            chat_zone,
+            &owner,
+            since.as_deref(),
+            anisette,
+        ) {
             Ok(res) => {
+                any_chat_zone_ok = true;
                 for rec in &res.records {
                     if let Some(cid) =
                         project_chat_record_into_store(rec, store, &mut chat_id_aliases)
@@ -1397,27 +1646,24 @@ where
                     store.set_sync_token(chat_zone, &tok);
                 }
             }
+            Err(err @ IMessageError::Crypto(_)) => {
+                log::warn!("chat zone {chat_zone} PCS decryption failed (cursor preserved): {err}");
+                chat_crypto_err = Some(err);
+            }
             Err(err) => {
                 log::debug!("chat zone {chat_zone} sync skipped: {err}");
             }
         }
     }
+    if !any_chat_zone_ok {
+        if let Some(err) = chat_crypto_err {
+            return Err(err);
+        }
+    }
 
     // 2. Unwrap `messageManateeZone` once, then stream pages with incremental tokens.
     let msg_zone = ck.fetch_zone(anisette, MESSAGE_MANATEE_ZONE, &owner)?;
-    let zone_pi = msg_zone
-        .protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .ok_or_else(|| {
-            IMessageError::CloudKit("messageManateeZone has no protection info".into())
-        })?;
-    let (zone_master, zone_ec_priv) = crate::pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
-    let zone_record_key: Option<Vec<u8>> = msg_zone
-        .record_protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .and_then(|der| crate::pcs_zone::unwrap_record(&der, &zone_ec_priv).ok());
+    let ctx = unwrap_zone_context(&msg_zone, MESSAGE_MANATEE_ZONE, &svc_privs)?;
 
     let max_records: usize = std::env::var("KC_MAX_RECORDS")
         .ok()
@@ -1441,17 +1687,22 @@ where
             _ => !page.changes.is_empty(),
         };
 
+        // Strictly decrypt every record on this page BEFORE projecting into
+        // `store` or advancing the sync cursor.
+        let mut decrypted_page = Vec::with_capacity(page.changes.len());
         for change in &page.changes {
             let Some(rec) = &change.record else { continue };
-            let decrypted = decrypt_record_fields(
-                rec,
-                MESSAGE_MANATEE_ZONE,
-                &zone_master,
-                &zone_ec_priv,
-                zone_record_key.as_deref(),
-            );
+            decrypted_page.push(decrypt_record_fields_with_context(rec, &ctx)?);
+        }
+
+        let mut truncated_mid_page = false;
+        for decrypted in &decrypted_page {
+            if summary.synced_messages >= max_records {
+                truncated_mid_page = true;
+                break;
+            }
             if let Some((stored, is_new)) = project_message_record_into_store(
-                &decrypted,
+                decrypted,
                 store,
                 &chat_id_aliases,
                 self_handle,
@@ -1463,9 +1714,16 @@ where
                 }
                 summary.messages.push(stored);
             }
-            if summary.synced_messages >= max_records {
-                break;
-            }
+        }
+
+        if truncated_mid_page {
+            // Do NOT persist `page.continuation_token` when truncated mid-page.
+            on_progress(
+                summary.synced_messages,
+                false,
+                &format!("Synced {} message(s)", summary.synced_messages),
+            );
+            break;
         }
 
         let unchanged = page.continuation_token.as_deref() == token.as_deref();
@@ -2018,6 +2276,317 @@ mod tests {
         assert!(project_message_update_record_into_store(&ret_rec, &mut store));
         assert!(store.get_message("TARGET-GUID-99").unwrap().unsent);
         assert!(store.get_message("TARGET-GUID-99").unwrap().text.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_gen_pcs_rotation_non_first_identity_template_prior_keys_and_cursor_preservation() {
+        use crate::cloudkit::{RecordChangeEntry, RetrieveChangesPage};
+        use crate::cloudkit_proto as p;
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "imsg-cloud-pcs-rotation-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = LocalStore::open(&dir).unwrap();
+
+        let svc_priv = [0x15u8; 32];
+        let svc_pub = crate::p256::public_from_scalar(&svc_priv);
+
+        // Multi-generation zone with 3 valid EC identities; record template is
+        // addressed to identity #2 (non-first!) and carries 2 prior field keys.
+        let zone_master = [0x51u8; 16];
+        let zone_id_1 = [0x61u8; 32];
+        let zone_id_2 = [0x62u8; 32];
+        let zone_id_3 = [0x63u8; 32];
+        let zone_pub_2 = crate::p256::public_from_scalar(&zone_id_2);
+        let zone_pub_3 = crate::p256::public_from_scalar(&zone_id_3);
+
+        let prior_key_gen0 = [0xB0u8; 16];
+        let prior_key_gen1 = [0xB1u8; 32];
+        let current_key_gen2 = [0xB2u8; 16];
+
+        let zone_pi = crate::pcs_zone::wrap_zone_multi(
+            &zone_master,
+            &[&zone_id_1, &zone_id_2, &zone_id_3],
+            &[&svc_pub],
+            5,
+        )
+        .unwrap();
+        let template_pi = crate::pcs_zone::wrap_record_template(
+            &current_key_gen2,
+            &[&prior_key_gen1, &prior_key_gen0],
+            &zone_pub_2,
+            5,
+        )
+        .unwrap();
+
+        let ck_zone = p::Zone {
+            protection_info: Some(p::ProtectionInfo {
+                protection_info: Some(zone_pi.clone()),
+                ..Default::default()
+            }),
+            record_protection_info: Some(p::ProtectionInfo {
+                protection_info: Some(template_pi),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let ctx = unwrap_zone_context(&ck_zone, MESSAGE_MANATEE_ZONE, &[svc_priv.to_vec()]).unwrap();
+        assert_eq!(ctx.zone_keys.ec_priv_keys.len(), 3);
+        assert!(ctx.record_template.is_some());
+
+        // Helper to build a PCS-encrypted MessageRecord with an explicit field key
+        // and optional per-record protection_info.
+        let mk_ck_str = |s: &str| -> Vec<u8> {
+            let mut out = vec![0x32, s.len() as u8];
+            out.extend_from_slice(s.as_bytes());
+            out
+        };
+        let mk_msg_record = |rec_name: &str,
+                             guid: &str,
+                             body: &str,
+                             field_key: &[u8],
+                             per_rec_pi: Option<Vec<u8>>|
+         -> p::Record {
+            let mut mp = Vec::new();
+            mp.push(0x1a);
+            mp.push(body.len() as u8);
+            mp.extend_from_slice(body.as_bytes());
+            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            gz.write_all(&mp).unwrap();
+            let mp_gz = gz.finish().unwrap();
+
+            let enc_field = |fname: &str, pt: &[u8]| {
+                let faad = format!("{MESSAGE_MANATEE_ZONE}-{rec_name}-{fname}");
+                let ct = crate::pcs::encrypt(field_key, pt, faad.as_bytes()).unwrap();
+                p::record::Field {
+                    identifier: Some(p::record::field::Identifier {
+                        name: Some(fname.into()),
+                    }),
+                    value: Some(p::record::field::Value {
+                        r#type: Some(p::record::field::value::Type::BytesType as i32),
+                        bytes_value: Some(ct),
+                        is_encrypted: Some(true),
+                        ..Default::default()
+                    }),
+                }
+            };
+            p::Record {
+                record_identifier: Some(p::RecordIdentifier {
+                    value: Some(p::Identifier {
+                        name: Some(rec_name.into()),
+                        r#type: Some(p::identifier::Type::Record as i32),
+                    }),
+                    zone_identifier: None,
+                }),
+                r#type: Some(p::record::Type {
+                    name: Some("MessageEncryptedV3".into()),
+                }),
+                record_field: vec![
+                    enc_field("msgProto", &mp_gz),
+                    enc_field("chatID", &mk_ck_str("iMessage;-;+14085550123")),
+                    enc_field("sender", &mk_ck_str("+14085550123")),
+                    enc_field("guid", &mk_ck_str(guid)),
+                ],
+                protection_info: per_rec_pi.map(|pi| p::ProtectionInfo {
+                    protection_info: Some(pi),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+
+        // Page 1: records across ALL 3 key generations (prior gen0, prior gen1, current gen2)
+        // plus a per-record protectionInfo wrapped to zone identity #3.
+        let per_rec_key = [0xC3u8; 16];
+        let per_rec_pi = crate::pcs_zone::wrap_record(&per_rec_key, &zone_pub_3).unwrap();
+        let page1 = RetrieveChangesPage {
+            changes: vec![
+                RecordChangeEntry {
+                    record_id: "REC-GEN0".into(),
+                    record_type: "MessageEncryptedV3".into(),
+                    etag: "e0".into(),
+                    change_type: 1,
+                    record: Some(mk_msg_record(
+                        "REC-GEN0",
+                        "GUID-GEN0",
+                        "history from gen0",
+                        &prior_key_gen0,
+                        None,
+                    )),
+                },
+                RecordChangeEntry {
+                    record_id: "REC-GEN1".into(),
+                    record_type: "MessageEncryptedV3".into(),
+                    etag: "e1".into(),
+                    change_type: 1,
+                    record: Some(mk_msg_record(
+                        "REC-GEN1",
+                        "GUID-GEN1",
+                        "history from gen1",
+                        &prior_key_gen1,
+                        None,
+                    )),
+                },
+                RecordChangeEntry {
+                    record_id: "REC-GEN2".into(),
+                    record_type: "MessageEncryptedV3".into(),
+                    etag: "e2".into(),
+                    change_type: 1,
+                    record: Some(mk_msg_record(
+                        "REC-GEN2",
+                        "GUID-GEN2",
+                        "history from gen2",
+                        &current_key_gen2,
+                        None,
+                    )),
+                },
+                RecordChangeEntry {
+                    record_id: "REC-ID3".into(),
+                    record_type: "MessageEncryptedV3".into(),
+                    etag: "e3".into(),
+                    change_type: 1,
+                    record: Some(mk_msg_record(
+                        "REC-ID3",
+                        "GUID-ID3",
+                        "per-record key under id3",
+                        &per_rec_key,
+                        Some(per_rec_pi),
+                    )),
+                },
+            ],
+            continuation_token: Some(b"tok-page-1".to_vec()),
+            status: 1,
+        };
+
+        let aliases = HashMap::new();
+        let count = apply_zone_changes_page(&ctx, &page1, &mut store, true, |dec, st| {
+            let _ = project_message_record_into_store(dec, st, &aliases, None);
+        })
+        .unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(
+            store.sync_token(MESSAGE_MANATEE_ZONE).as_deref(),
+            Some(&b"tok-page-1"[..])
+        );
+        assert_eq!(
+            store.get_message("GUID-GEN0").unwrap().text.as_deref(),
+            Some("history from gen0")
+        );
+        assert_eq!(
+            store.get_message("GUID-GEN1").unwrap().text.as_deref(),
+            Some("history from gen1")
+        );
+        assert_eq!(
+            store.get_message("GUID-GEN2").unwrap().text.as_deref(),
+            Some("history from gen2")
+        );
+        assert_eq!(
+            store.get_message("GUID-ID3").unwrap().text.as_deref(),
+            Some("per-record key under id3")
+        );
+
+        // Page 2: 1 valid record + 1 record with a tampered PCS GCM tag -> MUST fail closed
+        // and NEVER commit page 2 records or advance the sync cursor past `tok-page-1`!
+        let mut tampered_rec = mk_msg_record(
+            "REC-BAD",
+            "GUID-BAD",
+            "corrupt payload",
+            &current_key_gen2,
+            None,
+        );
+        if let Some(bytes) = tampered_rec.record_field[0]
+            .value
+            .as_mut()
+            .and_then(|v| v.bytes_value.as_mut())
+        {
+            let idx = bytes.len() - 1;
+            bytes[idx] ^= 0x80;
+        }
+        let page2 = RetrieveChangesPage {
+            changes: vec![
+                RecordChangeEntry {
+                    record_id: "REC-OK-P2".into(),
+                    record_type: "MessageEncryptedV3".into(),
+                    etag: "e4".into(),
+                    change_type: 1,
+                    record: Some(mk_msg_record(
+                        "REC-OK-P2",
+                        "GUID-OK-P2",
+                        "should not partially commit",
+                        &current_key_gen2,
+                        None,
+                    )),
+                },
+                RecordChangeEntry {
+                    record_id: "REC-BAD".into(),
+                    record_type: "MessageEncryptedV3".into(),
+                    etag: "e5".into(),
+                    change_type: 1,
+                    record: Some(tampered_rec),
+                },
+            ],
+            continuation_token: Some(b"tok-page-2".to_vec()),
+            status: 3,
+        };
+        assert!(
+            apply_zone_changes_page(&ctx, &page2, &mut store, true, |dec, st| {
+                let _ = project_message_record_into_store(dec, st, &aliases, None);
+            })
+            .is_err()
+        );
+        // Cursor MUST still be `tok-page-1`, and page 2's records must NOT be committed!
+        assert_eq!(
+            store.sync_token(MESSAGE_MANATEE_ZONE).as_deref(),
+            Some(&b"tok-page-1"[..])
+        );
+        assert!(store.get_message("GUID-OK-P2").is_none());
+        assert!(store.get_message("GUID-BAD").is_none());
+
+        // Zone with an unwrappable record_protection_info template MUST fail closed
+        // (never silently fall back to `zone_master`).
+        let unknown_pub = crate::p256::public_from_scalar(&[0xEEu8; 32]);
+        let bad_tpl = crate::pcs_zone::wrap_record(&current_key_gen2, &unknown_pub).unwrap();
+        let bad_zone = p::Zone {
+            protection_info: Some(p::ProtectionInfo {
+                protection_info: Some(zone_pi),
+                ..Default::default()
+            }),
+            record_protection_info: Some(p::ProtectionInfo {
+                protection_info: Some(bad_tpl),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(unwrap_zone_context(&bad_zone, MESSAGE_MANATEE_ZONE, &[svc_priv.to_vec()]).is_err());
+
+        // Empty opaque hex-ID chat record with no usable metadata MUST NOT create a blank chat.
+        let mut chat_aliases = HashMap::new();
+        let empty_hex_chat = DecryptedRecord {
+            record_name: "a94f3c8e01b24d567890abcdef123456".into(),
+            record_type: "chatEncryptedv2".into(),
+            fields: vec![],
+            unencrypted_fields: vec![],
+        };
+        assert!(project_chat_record_into_store(&empty_hex_chat, &mut store, &mut chat_aliases).is_none());
+        assert!(store.get_conversation("a94f3c8e01b24d567890abcdef123456").is_none());
+
+        // Even a chat record whose only field echoes the opaque hex ID without metadata is rejected.
+        let hex_only_chat = DecryptedRecord {
+            record_name: "deadbeef0123456789abcdef01234567".into(),
+            record_type: "chatEncryptedv2".into(),
+            fields: vec![("cid".into(), mk_ck_str("deadbeef0123456789abcdef01234567"))],
+            unencrypted_fields: vec![],
+        };
+        assert!(project_chat_record_into_store(&hex_only_chat, &mut store, &mut chat_aliases).is_none());
+        assert!(store.get_conversation("deadbeef0123456789abcdef01234567").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
