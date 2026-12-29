@@ -68,6 +68,11 @@ pub const MEDIA_GIF: MediaTypeInfo = MediaTypeInfo {
     mime_type: "image/gif",
     uti: "com.compuserve.gif",
 };
+pub const MEDIA_AVIF: MediaTypeInfo = MediaTypeInfo {
+    extension: "avif",
+    mime_type: "image/avif",
+    uti: "public.avif",
+};
 pub const MEDIA_WEBP: MediaTypeInfo = MediaTypeInfo {
     extension: "webp",
     mime_type: "image/webp",
@@ -154,11 +159,10 @@ pub fn detect_media_type_from_bytes(data: &[u8]) -> Option<MediaTypeInfo> {
     // ISOBMFF `ftyp` container: HEIC/HEIF, QuickTime MOV, M4A audio, MP4 video.
     if data.len() >= 12 && &data[4..8] == b"ftyp" {
         let box_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-        let ftyp_end = if box_size >= 12 {
-            box_size.min(data.len()).min(256)
-        } else {
-            data.len().min(64)
-        };
+        if box_size < 12 {
+            return None;
+        }
+        let ftyp_end = box_size.min(data.len()).min(256);
         let major = &data[8..12];
         let compat = if ftyp_end >= 16 { &data[16..ftyp_end] } else { &[] };
         let has_brand = |brands: &[&[u8; 4]]| {
@@ -168,6 +172,7 @@ pub fn detect_media_type_from_bytes(data: &[u8]) -> Option<MediaTypeInfo> {
                     .any(|c| brands.iter().any(|b| c == &b[..]))
         };
 
+        const AVIF_BRANDS: &[&[u8; 4]] = &[b"avif", b"avis"];
         const HEIC_BRANDS: &[&[u8; 4]] = &[
             b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heim", b"heis",
         ];
@@ -177,6 +182,11 @@ pub fn detect_media_type_from_bytes(data: &[u8]) -> Option<MediaTypeInfo> {
             b"isom", b"iso2", b"mp41", b"mp42", b"avc1", b"M4V ", b"dash", b"msnv", b"mp71",
         ];
 
+        // Check AVIF before HEIC because AVIF files frequently list `mif1`/`msf1`
+        // in their compatible brands list.
+        if has_brand(AVIF_BRANDS) {
+            return Some(MEDIA_AVIF);
+        }
         if has_brand(HEIC_BRANDS) {
             return Some(MEDIA_HEIC);
         }
@@ -1480,10 +1490,21 @@ fn decrypt_record_asset_containers_with_clear_key(
         .body
         .as_ref()
         .ok_or_else(|| IMessageError::Protocol("CloudKit asset response missing body".into()))?;
-    let refs = file_signature
-        .and_then(|s| body.references.iter().find(|r| r.file_checksum == s))
-        .or_else(|| body.references.first())
-        .ok_or_else(|| IMessageError::Protocol("CloudKit asset response missing references".into()))?;
+    let refs = match file_signature {
+        Some(sig) if !sig.is_empty() => body
+            .references
+            .iter()
+            .find(|r| r.file_checksum == sig)
+            .ok_or_else(|| {
+                IMessageError::Protocol(format!(
+                    "CloudKit asset response missing reference matching requested file_signature ({})",
+                    hex::encode(sig)
+                ))
+            })?,
+        _ => body.references.first().ok_or_else(|| {
+            IMessageError::Protocol("CloudKit asset response missing references".into())
+        })?,
+    };
 
     let mut container_cache: Vec<Option<Vec<u8>>> = vec![None; body.containers.len()];
     let mut out = Vec::new();
@@ -2190,5 +2211,43 @@ mod tests {
         assert_eq!(deny_hits.load(Ordering::SeqCst), 1);
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn avif_not_misclassified_as_heic_and_short_ftyp_box_rejected_and_sig_mismatch_fails_closed() {
+        // AVIF with mif1 compatible brand must detect as AVIF, never HEIC.
+        let avif_hdr = [
+            0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f', 0, 0, 0, 0,
+            b'm', b'i', b'f', b'1', b'm', b'i', b'a', b'f',
+        ];
+        assert_eq!(detect_media_type_from_bytes(&avif_hdr), Some(MEDIA_AVIF));
+
+        // Malformed ftyp with box_size < 12 must not scan beyond box boundary.
+        let bad_ftyp = [
+            0x00, 0x00, 0x00, 0x04, b'f', b't', b'y', b'p', b'h', b'e', b'i', b'c', 0, 0, 0, 0,
+        ];
+        assert_eq!(detect_media_type_from_bytes(&bad_ftyp), None);
+
+        // Requesting a non-matching file_signature must fail closed rather than falling back to first().
+        let auth_resp = mmcs_proto::AuthorizeGetResponse {
+            body: Some(mmcs_proto::authorize_get_response::Body {
+                references: vec![mmcs_proto::authorize_get_response::body::ChunkReferences {
+                    file_checksum: vec![0xAA; 21],
+                    chunk_references: vec![],
+                    ..Default::default()
+                }],
+                containers: vec![],
+            }),
+            ..Default::default()
+        };
+        let agent = ureq::AgentBuilder::new().build();
+        let err = decrypt_record_asset_containers_with_clear_key(
+            &agent,
+            &[0x11; 16],
+            &auth_resp,
+            Some(&[0xBB; 21]),
+            false,
+        );
+        assert!(err.is_err(), "mismatched file_signature must fail closed");
     }
 }

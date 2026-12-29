@@ -269,17 +269,34 @@ pub fn recover_all_pcs_private_keys(
                 continue;
             }
         };
-        let plist = plist::from_bytes::<plist::Value>(&plaintext)
-            .map_err(|error| shape_err(format!("item plist: {}", error)))?;
-        let dictionary = plist
-            .into_dictionary()
-            .ok_or_else(|| shape_err("item plist is not a dictionary"))?;
-        let dictionary = crate::keychain_items::decrypt_entry(&dictionary, class_key)?;
-        let key_der = dictionary
-            .get("v_Data")
-            .and_then(|value| value.as_data())
-            .ok_or_else(|| shape_err("item has no v_Data"))?;
-        let parsed = crate::pcs_zone::parse_all_pcs_private_keys(key_der);
+        let plist = match plist::from_bytes::<plist::Value>(&plaintext) {
+            Ok(p) => p,
+            Err(error) => {
+                last_item_err = Some(shape_err(format!("item plist: {}", error)));
+                continue;
+            }
+        };
+        let Some(dictionary) = plist.into_dictionary() else {
+            last_item_err = Some(shape_err("item plist is not a dictionary"));
+            continue;
+        };
+        let dictionary = match crate::keychain_items::decrypt_entry(&dictionary, class_key) {
+            Ok(d) => d,
+            Err(e) => {
+                last_item_err = Some(e);
+                continue;
+            }
+        };
+        let Some(key_der) = dictionary.get("v_Data").and_then(|value| value.as_data()) else {
+            last_item_err = Some(shape_err("item has no v_Data"));
+            continue;
+        };
+        let verified = crate::pcs_zone::parse_verified_ec_private_keys(key_der);
+        let parsed = if !verified.is_empty() {
+            verified
+        } else {
+            crate::pcs_zone::parse_all_pcs_private_keys(key_der)
+        };
         if parsed.is_empty() {
             match crate::pcs_zone::parse_pcs_private_key(key_der) {
                 Ok(pair) => {

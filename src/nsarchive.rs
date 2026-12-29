@@ -934,10 +934,11 @@ fn parse_apple_streamtyped_runs(tail: &[u8], text_utf16_len: usize) -> Vec<Strea
         }
         let location = cursor.min(text_utf16_len);
         let remaining = text_utf16_len.saturating_sub(location);
+        let is_last_segment = seg_idx + 1 == segments.len();
         let length = match len_hint {
             Some(l) if *l > 0 => (*l).min(remaining),
-            _ if segments.len() == 1 => remaining,
-            _ => remaining,
+            _ if segments.len() == 1 || is_last_segment => remaining,
+            _ => 0,
         };
         cursor = location.saturating_add(length).min(text_utf16_len);
         runs.push(StreamtypedAttributeRun {
@@ -1876,5 +1877,42 @@ mod tests {
             ies_decrypt_p384(&sk384, &decoded384, b"octagon-p384").unwrap(),
             b"tlk-secret-384"
         );
+    }
+
+    #[test]
+    fn multi_run_streamtyped_missing_first_length_does_not_collapse_second_run() {
+        // Two segments: first has no explicit length hint, second has length 5.
+        // Without the fix, run 0 consumed all remaining UTF-16 units and collapsed run 1 to length=0.
+        let mut blob = Vec::new();
+        blob.extend_from_slice(
+            b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSMutableAttributedString\x00",
+        );
+        blob.extend_from_slice(b"NSString\x01+\x0bhello world");
+        // Run 0 without length header (typedstream '+' + len + key + value)
+        blob.extend_from_slice(b"NSDictionary\x00");
+        let k1 = b"__kIMLinkAttributeName";
+        blob.push(b'+');
+        blob.push(k1.len() as u8);
+        blob.extend_from_slice(k1);
+        let v1 = b"https://a.example";
+        blob.push(b'+');
+        blob.push(v1.len() as u8);
+        blob.extend_from_slice(v1);
+        // Run 1 with explicit length = 5
+        blob.extend_from_slice(b"\x84\x02iI\x05NSDictionary\x00");
+        let k2 = b"__kIMLinkAttributeName";
+        blob.push(b'+');
+        blob.push(k2.len() as u8);
+        blob.extend_from_slice(k2);
+        let v2 = b"https://b.example";
+        blob.push(b'+');
+        blob.push(v2.len() as u8);
+        blob.extend_from_slice(v2);
+
+        let parsed = parse_streamtyped_attributed_string(&blob).unwrap();
+        assert_eq!(parsed.text, "hello world");
+        assert_eq!(parsed.runs.len(), 2);
+        assert_eq!(parsed.runs[0].length, 0);
+        assert_eq!(parsed.runs[1].length, 5);
     }
 }

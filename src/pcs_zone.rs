@@ -394,7 +394,7 @@ pub fn parse_all_pcs_private_keys(raw: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 /// (SEC1 `ECPrivateKey`, verified 64/96/97-byte `(pub_x, d)` blobs, or sibling
 /// `(pub, scalar)` pairs) — never guessing that an arbitrary 32-byte blob is an
 /// EC scalar instead of an AES-256 symmetric key.
-fn parse_verified_ec_private_keys(raw: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn parse_verified_ec_private_keys(raw: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut push_unique = |pair: (Vec<u8>, Vec<u8>)| {
         if pair.1.len() == 32
@@ -1551,13 +1551,17 @@ pub fn unwrap_zone_with_service_keys(
 
     // Decrypt EVERY PCS v3 payload we can authenticate and collect ALL valid zone
     // EC identities (never stopping at the first identity!) plus any prior zone
-    // master keys embedded in authenticated attributes.
+    // master keys embedded in authenticated attributes. Fail closed if any encrypted
+    // keybag payload cannot be authenticated under the available zone master keys so
+    // rotated key generations are never silently dropped.
     let mut ec_priv_keys: Vec<Vec<u8>> = Vec::new();
     let mut extra_master_keys: Vec<Vec<u8>> = Vec::new();
+    let mut undecrypted_payloads: usize = 0;
 
-    for payload in enc_payloads {
+    for payload in &enc_payloads {
+        let mut decrypted_for_payload = false;
         for zm in &master_keys {
-            let share_key = pcs::derive_share_key(zm);
+            let share_key = Zeroizing::new(pcs::derive_share_key(zm));
             let candidate_keys: [&[u8]; 2] = match sig_version {
                 Some(5) => [zm.as_slice(), &share_key[..]],
                 _ => [&share_key[..], zm.as_slice()],
@@ -1570,6 +1574,7 @@ pub fn unwrap_zone_with_service_keys(
                 }
             }
             if let Some(pt) = decrypted_pt {
+                decrypted_for_payload = true;
                 for (_pubx, priv_d) in parse_all_pcs_private_keys(&pt) {
                     if !ec_priv_keys.iter().any(|existing| existing == &priv_d) {
                         ec_priv_keys.push(priv_d);
@@ -1585,6 +1590,16 @@ pub fn unwrap_zone_with_service_keys(
                 break;
             }
         }
+        if !decrypted_for_payload {
+            undecrypted_payloads += 1;
+        }
+    }
+
+    if undecrypted_payloads > 0 {
+        return Err(IMessageError::Crypto(format!(
+            "failed to authenticate {undecrypted_payloads} of {} encrypted zone keybag(s) in zone protectionInfo",
+            enc_payloads.len()
+        )));
     }
 
     if ec_priv_keys.is_empty() {
@@ -2164,5 +2179,34 @@ mod tests {
         let unknown_pub = p256::public_from_scalar(&[0x66u8; 32]);
         let unknown_tpl = wrap_record(&current_key_gen2, &unknown_pub).unwrap();
         assert!(unwrapped.unwrap_record_template(&unknown_tpl).is_err());
+
+        // Zone containing 2 encrypted keybags where 1 fails authentication MUST fail closed
+        // instead of silently dropping the undecryptable rotated generation.
+        let mut raw_id1 = Vec::with_capacity(64);
+        raw_id1.extend_from_slice(&p256::public_x_from_scalar(&zone_id_1));
+        raw_id1.extend_from_slice(&zone_id_1);
+        let mut raw_id2 = Vec::with_capacity(64);
+        raw_id2.extend_from_slice(&p256::public_x_from_scalar(&zone_id_2));
+        raw_id2.extend_from_slice(&zone_id_2);
+        let good_keybag = pcs::encrypt(&zone_master, &raw_id1, b"").unwrap();
+        let mut bad_keybag = pcs::encrypt(&zone_master, &raw_id2, b"").unwrap();
+        let last_b = bad_keybag.len() - 1;
+        bad_keybag[last_b] ^= 0x5A;
+        let (eph_partial, wrap_partial) = rfc6637_wrap(&zone_master, &svc_pub_1).unwrap();
+        let rfc_partial = encode_rfc6637_blob(&eph_partial, &wrap_partial);
+        let mut entry_partial = Vec::new();
+        entry_partial.extend_from_slice(&der_integer_u64(1));
+        entry_partial.extend_from_slice(&der_tlv(0x04, &[0x11u8; 20]));
+        entry_partial.extend_from_slice(&der_tlv(0x04, &rfc_partial));
+        let mut partial_zone_body = Vec::new();
+        partial_zone_body.extend_from_slice(&der_integer_u64(5));
+        partial_zone_body.extend_from_slice(&der_tlv(0x31, &der_tlv(0x30, &entry_partial)));
+        partial_zone_body.extend_from_slice(&der_tlv(0x04, &good_keybag));
+        partial_zone_body.extend_from_slice(&der_tlv(0x04, &bad_keybag));
+        let partial_zone_der = der_tlv(0x30, &partial_zone_body);
+        assert!(
+            unwrap_zone_with_service_keys(&partial_zone_der, &[svc_priv_1.to_vec()]).is_err(),
+            "zone with an undecryptable rotated keybag must fail closed"
+        );
     }
 }

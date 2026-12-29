@@ -426,7 +426,6 @@ fn decrypt_cipher_blob(record_key: &[u8], field_name: &str, blob: &[u8]) -> Resu
 
 fn looks_like_image(bytes: &[u8]) -> bool {
     detect_avatar_media_type(bytes).is_some()
-        || (bytes.len() >= 12 && &bytes[4..8] == b"ftyp")
 }
 
 fn fetch_public_asset_bytes(asset: &crate::cloudkit_proto::Asset) -> Option<Vec<u8>> {
@@ -643,14 +642,16 @@ where
                     if !pt.is_empty() && pt.len() <= MAX_AVATAR_BYTES {
                         nick.avatar_bytes = Some(pt);
                     }
-                } else if looks_like_image(&raw_asset) {
+                } else if (encrypted_attempts == 0 || encrypted_successes > 0)
+                    && looks_like_image(&raw_asset)
+                {
                     nick.avatar_bytes = Some(raw_asset);
                 }
             }
         }
     }
 
-    if encrypted_attempts > 0 && encrypted_successes == 0 && nick == SharedNickname::default() {
+    if encrypted_attempts > 0 && encrypted_successes == 0 {
         return Err(last_crypto_err.unwrap_or_else(|| {
             IMessageError::Crypto("all encrypted nickname fields failed authentication".into())
         }));
@@ -916,5 +917,44 @@ mod tests {
 
         // Malformed bplist fails gracefully without panicking.
         assert!(parse_nickname_bplist(b"not a plist").is_err());
+
+        // Non-image ftyp (MP4 video) must NOT be accepted by looks_like_image,
+        // and tampered encryptedData + raw PNG avatarAsset must fail closed.
+        let mp4_ftyp = [
+            0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2', 0, 0, 0, 0,
+            b'i', b's', b'o', b'm', b'm', b'p', b'4', b'2',
+        ];
+        assert!(!looks_like_image(&mp4_ftyp));
+
+        let tampered_enc_with_raw_png = Record {
+            record_field: vec![
+                RecordField {
+                    identifier: Some(RecordFieldIdentifier {
+                        name: Some("encryptedData".into()),
+                    }),
+                    value: Some(RecordFieldValue {
+                        bytes_value: Some(vec![0xAA; 64]),
+                        ..Default::default()
+                    }),
+                },
+                RecordField {
+                    identifier: Some(RecordFieldIdentifier {
+                        name: Some("avatarAsset".into()),
+                    }),
+                    value: Some(RecordFieldValue {
+                        asset_value: Some(Asset {
+                            data: Some(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(
+            decode_nickname_record(&tampered_enc_with_raw_png, &nk).is_err(),
+            "raw avatar fallback must never mask failed encryptedData auth"
+        );
     }
 }

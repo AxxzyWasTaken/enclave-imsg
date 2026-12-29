@@ -791,6 +791,12 @@ pub fn upload_attachment_with_token(
     mmcs_owner: &str,
     auth_token: &str,
 ) -> Result<UploadedAttachment> {
+    if prepared.size > MAX_MMCS_DOWNLOAD_BYTES {
+        return Err(IMessageError::Protocol(format!(
+            "MMCS V1 attachment size {} exceeds limit {MAX_MMCS_DOWNLOAD_BYTES}",
+            prepared.size
+        )));
+    }
     let auth_put = build_authorize_put_v1(prepared, auth_token);
     execute_mmcs_put_flow(
         agent,
@@ -829,6 +835,12 @@ pub fn upload_attachment(
     prepared: &PreparedAttachment,
     msg_id: i32,
 ) -> Result<UploadedAttachment> {
+    if prepared.size > MAX_MMCS_DOWNLOAD_BYTES {
+        return Err(IMessageError::Protocol(format!(
+            "MMCS V1 attachment size {} exceeds limit {MAX_MMCS_DOWNLOAD_BYTES}",
+            prepared.size
+        )));
+    }
     let mut auth_put = build_authorize_put_v1(prepared, "");
     for d in &mut auth_put.data {
         d.token = None;

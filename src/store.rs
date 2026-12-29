@@ -1384,23 +1384,40 @@ fn normalize_participant_uris(list: &[String]) -> Vec<String> {
 }
 
 fn push_reaction_dedup(list: &mut Vec<StoredReaction>, reaction: StoredReaction) -> bool {
-    let already = list.iter().any(|r| {
-        let same_sender = match (r.sender.as_deref(), reaction.sender.as_deref()) {
+    let same_key = |r: &StoredReaction, target: &StoredReaction| {
+        let same_sender = match (r.sender.as_deref(), target.sender.as_deref()) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             (None, None) => true,
             _ => false,
         };
-        same_sender
-            && r.reaction_label == reaction.reaction_label
-            && r.removed == reaction.removed
-            && r.part_index == reaction.part_index
-    });
-    if !already {
-        list.push(reaction);
-        true
-    } else {
-        false
+        same_sender && r.reaction_label == target.reaction_label && r.part_index == target.part_index
+    };
+
+    // Exact duplicate check: same sender/label/part/removed AND identical timestamp (or when
+    // either timestamp is absent, only deduplicate against the latest chronological entry for
+    // that (sender, label, part) so an `add -> remove -> re-add` sequence is never collapsed).
+    if let Some(ts) = reaction.timestamp_ns {
+        if list
+            .iter()
+            .any(|r| same_key(r, &reaction) && r.removed == reaction.removed && r.timestamp_ns == Some(ts))
+        {
+            return false;
+        }
+        // If an untimestamped entry for the same state is the latest event for this key,
+        // fill in its timestamp rather than duplicating it.
+        if let Some(last) = list.iter_mut().rev().find(|r| same_key(r, &reaction)) {
+            if last.removed == reaction.removed && last.timestamp_ns.is_none() {
+                last.timestamp_ns = Some(ts);
+                return false;
+            }
+        }
+    } else if let Some(last) = list.iter().rev().find(|r| same_key(r, &reaction)) {
+        if last.removed == reaction.removed {
+            return false;
+        }
     }
+    list.push(reaction);
+    true
 }
 
 /// Merge an incoming `attachmentManateeZone` record into an existing index entry,
@@ -1568,7 +1585,12 @@ fn is_missing_or_unknown_id(s: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case("unknown")
 }
 
-fn attachments_match_for_dedup(existing: &StoredAttachment, incoming: &StoredAttachment) -> bool {
+fn attachments_match_for_dedup(
+    existing: &StoredAttachment,
+    incoming: &StoredAttachment,
+    existing_all: &[StoredAttachment],
+    incoming_all: &[StoredAttachment],
+) -> bool {
     if !existing.guid.trim().is_empty()
         && existing.guid.trim().eq_ignore_ascii_case(incoming.guid.trim())
     {
@@ -1576,17 +1598,72 @@ fn attachments_match_for_dedup(existing: &StoredAttachment, incoming: &StoredAtt
     }
     // Live APNs attachments often use the filename as `guid`, while CloudKit
     // `attachmentManateeZone` records use `at_<part>_<MSG_GUID>` with the same `filename`.
+    // Guard against collapsing two distinct same-named attachments (e.g. two `image.png`
+    // photos in one message) by requiring compatible MIME type AND either:
+    //  - matching content digest (`mmcs_signature_hex`), OR
+    //  - matching positive sizes + unique filename within each side (or matching filename/size).
+    if let (Some(es), Some(ins)) = (
+        existing
+            .mmcs_signature_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        incoming
+            .mmcs_signature_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        if es.eq_ignore_ascii_case(ins) {
+            return true;
+        }
+        // Distinct non-empty MMCS digests definitely refer to distinct attachments.
+        return false;
+    }
     if let (Some(ef), Some(inf)) = (
         existing.filename.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         incoming.filename.as_deref().map(str::trim).filter(|s| !s.is_empty()),
     ) {
         if ef.eq_ignore_ascii_case(inf) {
-            let sizes_compatible = match (existing.size, incoming.size) {
-                (Some(a), Some(b)) if a > 0 && b > 0 => a == b,
-                _ => true,
-            };
-            if sizes_compatible {
-                return true;
+            // If both carry MIME types and they disagree, they are not the same attachment.
+            if let (Some(em), Some(im)) = (
+                existing.mime_type.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                incoming.mime_type.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                if !em.eq_ignore_ascii_case(im) {
+                    return false;
+                }
+            }
+            let existing_name_count = existing_all
+                .iter()
+                .filter(|a| {
+                    a.filename
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(ef))
+                })
+                .count();
+            let incoming_name_count = incoming_all
+                .iter()
+                .filter(|a| {
+                    a.filename
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(inf))
+                })
+                .count();
+            let uniquely_named = existing_name_count == 1 && incoming_name_count == 1;
+            match (existing.size, incoming.size) {
+                (Some(a), Some(b)) if a > 0 && b > 0 => {
+                    if a == b && uniquely_named {
+                        return true;
+                    }
+                }
+                _ => {
+                    if uniquely_named {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -1721,16 +1798,32 @@ fn merge_stored_message_metadata(
     if !existing.edits.is_empty() {
         let mut merged = existing.edits.clone();
         for e in std::mem::take(&mut incoming.edits) {
-            if let Some(prev) = merged
-                .iter_mut()
-                .find(|old| old.text == e.text && old.part_index == e.part_index)
-            {
-                if prev.timestamp_ns.is_none() && e.timestamp_ns.is_some() {
-                    prev.timestamp_ns = e.timestamp_ns;
-                }
+            let dup = if let Some(ts) = e.timestamp_ns {
+                merged.iter().any(|old| {
+                    old.text == e.text && old.part_index == e.part_index && old.timestamp_ns == Some(ts)
+                })
             } else {
+                merged
+                    .iter()
+                    .rev()
+                    .find(|old| old.part_index == e.part_index)
+                    .is_some_and(|last| last.text == e.text)
+            };
+            if !dup {
+                if let Some(ts) = e.timestamp_ns {
+                    if let Some(last) = merged.iter_mut().rev().find(|old| old.part_index == e.part_index) {
+                        if last.text == e.text && last.timestamp_ns.is_none() {
+                            last.timestamp_ns = Some(ts);
+                            continue;
+                        }
+                    }
+                }
                 merged.push(e);
             }
+        }
+        // Keep chronological order when timestamps are present.
+        if merged.iter().all(|e| e.timestamp_ns.is_some()) {
+            merged.sort_by_key(|e| e.timestamp_ns);
         }
         incoming.edits = merged;
     }
@@ -1765,18 +1858,24 @@ fn merge_stored_message_metadata(
         for r in std::mem::take(&mut incoming.reactions) {
             push_reaction_dedup(&mut merged, r);
         }
+        if merged.iter().all(|r| r.timestamp_ns.is_some()) {
+            merged.sort_by_key(|r| r.timestamp_ns);
+        }
         incoming.reactions = merged;
     }
 
     if !existing.attachments.is_empty() {
         let mut matched_existing = vec![false; existing.attachments.len()];
+        let incoming_snapshot = incoming.attachments.clone();
         for att in &mut incoming.attachments {
             let match_idx = existing
                 .attachments
                 .iter()
                 .enumerate()
                 .find(|(idx, old)| {
-                    !matched_existing[*idx] && old.guid.trim().eq_ignore_ascii_case(att.guid.trim())
+                    !matched_existing[*idx]
+                        && !old.guid.trim().is_empty()
+                        && old.guid.trim().eq_ignore_ascii_case(att.guid.trim())
                 })
                 .or_else(|| {
                     existing
@@ -1784,7 +1883,13 @@ fn merge_stored_message_metadata(
                         .iter()
                         .enumerate()
                         .find(|(idx, old)| {
-                            !matched_existing[*idx] && attachments_match_for_dedup(old, att)
+                            !matched_existing[*idx]
+                                && attachments_match_for_dedup(
+                                    old,
+                                    att,
+                                    &existing.attachments,
+                                    &incoming_snapshot,
+                                )
                         })
                 })
                 .map(|(idx, _)| idx);
@@ -2643,6 +2748,134 @@ mod tests {
             .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
             .collect();
         assert_eq!(entries, vec![STORE_FILENAME.to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_filename_multi_attachments_and_reaction_edit_chronology_preserved() {
+        let dir = std::env::temp_dir().join(format!(
+            "imsg-store-multi-att-chronology-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = LocalStore::open(&dir).unwrap();
+
+        // 1. Two distinct attachments both named `image.png` with distinct GUIDs must NEVER
+        //    collapse into 1 during APNs <-> CloudKit merge.
+        store.upsert_message(StoredMessage {
+            guid: "MULTI-ATT-1".into(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            attachments: vec![
+                StoredAttachment {
+                    guid: "at_0_MULTI-ATT-1".into(),
+                    filename: Some("image.png".into()),
+                    mime_type: Some("image/png".into()),
+                    size: Some(1024),
+                    ..Default::default()
+                },
+                StoredAttachment {
+                    guid: "at_1_MULTI-ATT-1".into(),
+                    filename: Some("image.png".into()),
+                    mime_type: Some("image/png".into()),
+                    size: Some(1024),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        store.merge_cloud_message(StoredMessage {
+            guid: "MULTI-ATT-1".into(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            attachments: vec![StoredAttachment {
+                guid: "at_2_MULTI-ATT-1".into(),
+                filename: Some("image.png".into()),
+                mime_type: Some("image/png".into()),
+                size: Some(1024),
+                has_cloud_asset: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            store.get_message("MULTI-ATT-1").unwrap().attachments.len(),
+            3,
+            "same-named attachments with distinct GUIDs must not collapse"
+        );
+
+        // 2. Reaction `add -> remove -> re-add` and edit `A -> B -> A` chronology preserved.
+        store.upsert_message(StoredMessage {
+            guid: "CHRONO-1".into(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            text: Some("A".into()),
+            reactions: vec![StoredReaction {
+                sender: Some("mailto:alice@example.com".into()),
+                reaction_label: "Heart".into(),
+                part_index: 0,
+                removed: false,
+                timestamp_ns: Some(100),
+            }],
+            edits: vec![StoredEdit {
+                text: "A".into(),
+                part_index: 0,
+                timestamp_ns: Some(100),
+            }],
+            ..Default::default()
+        });
+        store.upsert_message(StoredMessage {
+            guid: "CHRONO-1".into(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            text: Some("A".into()),
+            reactions: vec![
+                StoredReaction {
+                    sender: Some("mailto:alice@example.com".into()),
+                    reaction_label: "Heart".into(),
+                    part_index: 0,
+                    removed: false,
+                    timestamp_ns: Some(100),
+                },
+                StoredReaction {
+                    sender: Some("mailto:alice@example.com".into()),
+                    reaction_label: "Heart".into(),
+                    part_index: 0,
+                    removed: true,
+                    timestamp_ns: Some(101),
+                },
+                StoredReaction {
+                    sender: Some("mailto:alice@example.com".into()),
+                    reaction_label: "Heart".into(),
+                    part_index: 0,
+                    removed: false,
+                    timestamp_ns: Some(102),
+                },
+            ],
+            edits: vec![
+                StoredEdit {
+                    text: "A".into(),
+                    part_index: 0,
+                    timestamp_ns: Some(100),
+                },
+                StoredEdit {
+                    text: "B".into(),
+                    part_index: 0,
+                    timestamp_ns: Some(101),
+                },
+                StoredEdit {
+                    text: "A".into(),
+                    part_index: 0,
+                    timestamp_ns: Some(102),
+                },
+            ],
+            ..Default::default()
+        });
+        let chrono = store.get_message("CHRONO-1").unwrap();
+        assert_eq!(chrono.reactions.len(), 3);
+        assert_eq!(chrono.edits.len(), 3);
+        assert!(!chrono.reactions[2].removed);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

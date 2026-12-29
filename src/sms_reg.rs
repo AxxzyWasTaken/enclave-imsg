@@ -554,12 +554,30 @@ impl OutgoingSmsMessage {
 
     /// Return `true` when carrier/protocol constraints require MMS (`c = 144`)
     /// instead of single-segment SMS (`c = 143`): group recipients (`> 1`),
-    /// subject present, media parts present, or text exceeding [`SMS_SINGLE_SEGMENT_LIMIT`].
+    /// subject present, media parts present, or text exceeding a single SMS
+    /// segment (160 GSM-7 characters or 70 UTF-16 code units for UCS-2 text).
     pub fn requires_mms(&self) -> bool {
-        self.recipients.len() > 1
+        if self.recipients.len() > 1
             || self.subject.as_deref().is_some_and(|s| !s.is_empty())
             || !self.parts.is_empty()
-            || self.text.chars().count() > SMS_SINGLE_SEGMENT_LIMIT
+        {
+            return true;
+        }
+        let is_gsm7_compatible = self.text.chars().all(|c| c.is_ascii() && !c.is_control() || matches!(c, '\n' | '\r'));
+        if is_gsm7_compatible {
+            self.text.chars().count() > SMS_SINGLE_SEGMENT_LIMIT
+        } else {
+            self.text.encode_utf16().count() > 70
+        }
+    }
+
+    /// Effective service label (`"MMS"` or `"SMS"`) derived dynamically from current fields.
+    pub fn effective_service(&self) -> &'static str {
+        if self.requires_mms() {
+            "MMS"
+        } else {
+            "SMS"
+        }
     }
 
     /// Relay command ID (`144` for MMS, `143` for SMS).
@@ -616,6 +634,10 @@ pub struct SmsRelayEnableResponse {
     pub request_guid: Option<String>,
     pub pin: Option<String>,
     pub reason: Option<String>,
+    /// Whether this `c = 145` response arrived inside an authenticated encrypted
+    /// envelope from a known sibling device (`Some(true)`), vs an unencrypted
+    /// outer control frame (`None`).
+    pub verified: Option<bool>,
 }
 
 /// Outer APNs envelope metadata supplied when decoding a `com.apple.private.alloy.sms` frame.
@@ -719,17 +741,53 @@ impl SmsRelayStateMachine {
     }
 
     /// Apply an incoming `c = 145` enable/pairing confirmation from the iPhone.
+    ///
+    /// Security invariants:
+    /// - Rejects unauthenticated (`verified != Some(true)`) control frames without
+    ///   mutating state (returns `false`).
+    /// - Transitions to `Paired` (or `Rejected`) ONLY when currently in
+    ///   `PairingRequested { request_guid }` AND `resp.request_guid` correlates
+    ///   with that pending request.
+    /// - Transitions to `Disabled` only from `Paired` or `PairingRequested` when
+    ///   authenticated (`verified == Some(true)`).
     pub fn apply_enable_response(
         &mut self,
         resp: &SmsRelayEnableResponse,
         refreshed_devices: Option<Vec<SmsRelayDevice>>,
-    ) {
+    ) -> bool {
+        if resp.verified != Some(true) {
+            return false;
+        }
         if let Some(devs) = refreshed_devices {
             self.discovered = devs;
         }
         if resp.disabled {
-            self.state = SmsRelayState::Disabled;
-        } else if resp.accepted {
+            if matches!(
+                self.state,
+                SmsRelayState::Paired { .. } | SmsRelayState::PairingRequested { .. }
+            ) {
+                self.state = SmsRelayState::Disabled;
+                return true;
+            }
+            return false;
+        }
+        let SmsRelayState::PairingRequested {
+            request_guid: expected_guid,
+        } = &self.state
+        else {
+            return false;
+        };
+        if !expected_guid.trim().is_empty() {
+            let matches_guid = resp
+                .request_guid
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|g| g.eq_ignore_ascii_case(expected_guid.trim()));
+            if !matches_guid {
+                return false;
+            }
+        }
+        if resp.accepted {
             if self.discovered.is_empty() {
                 self.state = SmsRelayState::Rejected {
                     reason: "iPhone confirmed forwarding, but no relay device token is available"
@@ -748,6 +806,7 @@ impl SmsRelayStateMachine {
                     .unwrap_or_else(|| "Text Message Forwarding pairing was declined".into()),
             };
         }
+        true
     }
 
     /// Whether outbound SMS/MMS relay sends are currently permitted.
@@ -1085,6 +1144,7 @@ pub fn decode_sms_relay_event(
                 request_guid,
                 pin,
                 reason,
+                verified: meta.verified,
             }))
         }
         CMD_SMS_SEND_OK => {
@@ -1346,6 +1406,7 @@ mod tests {
             request_guid: Some("REQ-GUID-1".into()),
             pin: Some("482910".into()),
             reason: None,
+            verified: meta.verified,
         };
         let d145 = plist::from_bytes::<plist::Value>(&encode_enable_response_payload(&confirm))
             .unwrap()
@@ -1436,49 +1497,97 @@ mod tests {
         ));
         assert!(!sm.can_send());
 
-        // iPhone confirms pairing -> Paired & ready when topic subscribed.
-        sm.apply_enable_response(
+        // Unauthenticated / unencrypted c=145 MUST be ignored without transitioning state.
+        assert!(!sm.apply_enable_response(
             &SmsRelayEnableResponse {
                 accepted: true,
                 disabled: false,
                 request_guid: Some("REQ-42".into()),
                 pin: None,
                 reason: None,
+                verified: None,
             },
             None,
-        );
+        ));
+        assert!(matches!(
+            sm.state(),
+            SmsRelayState::PairingRequested { request_guid } if request_guid == "REQ-42"
+        ));
+        // Authenticated c=145 with mismatched request_guid MUST also be ignored.
+        assert!(!sm.apply_enable_response(
+            &SmsRelayEnableResponse {
+                accepted: true,
+                disabled: false,
+                request_guid: Some("WRONG-GUID".into()),
+                pin: None,
+                reason: None,
+                verified: Some(true),
+            },
+            None,
+        ));
+        assert!(!sm.can_send());
+
+        // Authenticated iPhone confirmation with matching request_guid -> Paired & ready.
+        assert!(sm.apply_enable_response(
+            &SmsRelayEnableResponse {
+                accepted: true,
+                disabled: false,
+                request_guid: Some("REQ-42".into()),
+                pin: None,
+                reason: None,
+                verified: Some(true),
+            },
+            None,
+        ));
         assert!(sm.can_send());
         assert_eq!(sm.ensure_send_ready().unwrap().len(), 1);
         assert!(sm.capability_report(true).is_ready());
         assert!(sm.capability_report(true).remediation_hint().is_none());
         assert!(!sm.capability_report(false).is_ready());
 
-        // iPhone disables forwarding -> Disabled.
-        sm.apply_enable_response(
+        // Spoofed unauthenticated disable MUST be ignored.
+        assert!(!sm.apply_enable_response(
             &SmsRelayEnableResponse {
                 accepted: false,
                 disabled: true,
                 request_guid: None,
                 pin: None,
                 reason: None,
+                verified: None,
             },
             None,
-        );
+        ));
+        assert!(sm.can_send());
+
+        // Authenticated iPhone disables forwarding -> Disabled.
+        assert!(sm.apply_enable_response(
+            &SmsRelayEnableResponse {
+                accepted: false,
+                disabled: true,
+                request_guid: None,
+                pin: None,
+                reason: None,
+                verified: Some(true),
+            },
+            None,
+        ));
         assert_eq!(sm.state(), &SmsRelayState::Disabled);
         assert!(!sm.can_send());
         assert!(sm.capability_report(true).diagnostic_summary().contains("disabled"));
 
-        // iPhone rejects pairing -> Rejected with reason.
-        sm.apply_enable_response(
+        // Re-initiate pairing and receive authenticated rejection with matching GUID -> Rejected.
+        sm.begin_pairing("REQ-43");
+        assert!(sm.apply_enable_response(
             &SmsRelayEnableResponse {
                 accepted: false,
                 disabled: false,
-                request_guid: None,
+                request_guid: Some("REQ-43".into()),
                 pin: None,
                 reason: Some("PIN mismatch".into()),
+                verified: Some(true),
             },
             None,
-        );
+        ));
         assert_eq!(
             sm.state(),
             &SmsRelayState::Rejected {
@@ -1486,6 +1595,14 @@ mod tests {
             }
         );
         assert!(sm.capability_report(true).diagnostic_summary().contains("PIN mismatch"));
+
+        // UCS-2 (> 70 UTF-16 code units) automatically upgrades SMS to MMS.
+        let ucs2_short = OutgoingSmsMessage::new_sms(vec!["+14155550123".into()], "😀".repeat(35));
+        assert!(!ucs2_short.requires_mms());
+        let ucs2_long = OutgoingSmsMessage::new_sms(vec!["+14155550123".into()], "😀".repeat(36));
+        assert!(ucs2_long.requires_mms());
+        assert_eq!(ucs2_long.command_id(), CMD_MMS_OUTGOING);
+        assert_eq!(ucs2_long.effective_service(), "MMS");
 
         // mark_paired then losing all discovered devices reverts to Unpaired.
         sm.mark_paired(vec![iphone]);
