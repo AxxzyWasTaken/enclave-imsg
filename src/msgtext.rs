@@ -37,18 +37,28 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Extract the message text from a decrypted msgProto field: gunzip, then
-/// field 3 (plain-text body), falling back to decoding the `streamtyped`
-/// `NSAttributedString` in field 4 when field 3 is absent.
+fn is_only_attachment_placeholder(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c == '\u{fffc}' || c.is_whitespace())
+}
+
+/// Extract the message text from a decrypted msgProto field: decode (raw or
+/// gzipped), then field 3 (plain-text body), falling back to decoding the
+/// `streamtyped` or `NSKeyedArchiver` `NSAttributedString` in field 4 whenever
+/// field 3 is absent, empty, or contains only attachment placeholders (`U+FFFC`)
+/// while field 4 carries readable text.
 pub fn msgproto_text(msgproto_field: &[u8]) -> Result<Option<String>> {
     let inner = decode_msgproto(msgproto_field)?;
     let fields = parse_wire(&inner)?;
+    let mut field3_text: Option<String> = None;
     for field in &fields {
         if field.number == 3 {
             if let WireValue::Bytes(b) = field.value {
                 if let Ok(s) = String::from_utf8(b.to_vec()) {
                     if !s.is_empty() {
-                        return Ok(Some(s));
+                        if !is_only_attachment_placeholder(&s) {
+                            return Ok(Some(s));
+                        }
+                        field3_text = Some(s);
                     }
                 }
             }
@@ -57,41 +67,44 @@ pub fn msgproto_text(msgproto_field: &[u8]) -> Result<Option<String>> {
     for field in &fields {
         if field.number == 4 {
             if let WireValue::Bytes(b) = field.value {
-                if let Ok(attr) = crate::nsarchive::parse_streamtyped_attributed_string(b) {
-                    if !attr.text.is_empty() {
+                if let Ok(attr) = crate::nsarchive::parse_attributed_body(b) {
+                    if !attr.text.is_empty()
+                        && (field3_text.is_none() || !is_only_attachment_placeholder(&attr.text))
+                    {
                         return Ok(Some(attr.text));
                     }
                 }
             }
         }
     }
-    Ok(None)
+    Ok(field3_text)
 }
 
-/// Parse the `streamtyped` `NSAttributedString` blob in `msgProto` field 4.
+/// Parse the `streamtyped` or `NSKeyedArchiver` `NSAttributedString` blob in
+/// `msgProto` field 4.
 pub fn msgproto_attributed_parsed(
     msgproto_field: &[u8],
 ) -> Result<Option<crate::nsarchive::StreamtypedAttributedString>> {
     let Some(raw) = msgproto_attributed(msgproto_field)? else {
         return Ok(None);
     };
-    Ok(Some(crate::nsarchive::parse_streamtyped_attributed_string(&raw)?))
+    Ok(Some(crate::nsarchive::parse_attributed_body(&raw)?))
 }
 
-/// Extract plain UTF-8 message text from an Apple `streamtyped`
-/// `NSAttributedString` blob (`chat.db` / `sms.db` `attributedBody` or
-/// `message_summary_info` edit payloads).
+/// Extract plain UTF-8 message text from an Apple `streamtyped` or
+/// `NSKeyedArchiver` `NSAttributedString` blob (`chat.db` / `sms.db`
+/// `attributedBody` or `message_summary_info` edit payloads).
 pub fn parse_streamtyped_text(blob: &[u8]) -> Option<String> {
-    crate::nsarchive::parse_streamtyped_attributed_string(blob)
+    crate::nsarchive::parse_attributed_body(blob)
         .ok()
         .map(|a| a.text)
         .filter(|s| !s.is_empty())
 }
 
-/// The attributed-string blob (field 4) — streamtyped NSAttributedString.
-/// Returned raw for the nsarchive parser.
+/// The attributed-string blob (field 4) — `streamtyped` or `NSKeyedArchiver`
+/// `NSAttributedString` (handles both gzipped and uncompressed `msgProto`).
 pub fn msgproto_attributed(msgproto_field: &[u8]) -> Result<Option<Vec<u8>>> {
-    let inner = gunzip(msgproto_field)?;
+    let inner = decode_msgproto(msgproto_field)?;
     for field in parse_wire(&inner)? {
         if field.number == 4 {
             if let WireValue::Bytes(b) = field.value {
@@ -316,8 +329,24 @@ pub fn decode_message_v3_record(
                             out.attachment_guids.push(aguid);
                         }
                     }
-                    if let Ok(attr) = crate::nsarchive::parse_streamtyped_attributed_string(b) {
-                        if out.text.is_none() && !attr.text.is_empty() {
+                    if let Ok(attr) = crate::nsarchive::parse_attributed_body(b) {
+                        for aguid in attr.file_transfer_guids() {
+                            if !out
+                                .attachment_guids
+                                .iter()
+                                .any(|existing| existing.eq_ignore_ascii_case(&aguid))
+                            {
+                                out.attachment_guids.push(aguid);
+                            }
+                        }
+                        if !attr.text.is_empty()
+                            && (out.text.is_none()
+                                || out
+                                    .text
+                                    .as_deref()
+                                    .is_some_and(is_only_attachment_placeholder)
+                                    && !is_only_attachment_placeholder(&attr.text))
+                        {
                             out.text = Some(attr.text.clone());
                         }
                         out.attributed = Some(attr);
@@ -420,6 +449,46 @@ pub fn decode_message_v3_record(
             }
         }
     }
+    // Fallback text preservation from top-level fields if msgProto omitted text/attributedBody.
+    if out.attributed.is_none() {
+        for k in ["attributedBody", "ab", "ati"] {
+            if let Some(raw_ab) = find_field(fields, k) {
+                if let Ok(attr) = crate::nsarchive::parse_attributed_body(raw_ab) {
+                    for aguid in attr.file_transfer_guids() {
+                        if !out
+                            .attachment_guids
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(&aguid))
+                        {
+                            out.attachment_guids.push(aguid);
+                        }
+                    }
+                    if !attr.text.is_empty()
+                        && (out.text.is_none()
+                            || out
+                                .text
+                                .as_deref()
+                                .is_some_and(is_only_attachment_placeholder)
+                                && !is_only_attachment_placeholder(&attr.text))
+                    {
+                        out.text = Some(attr.text.clone());
+                    }
+                    out.attributed = Some(attr);
+                    break;
+                }
+            }
+        }
+    }
+    if out.text.is_none() {
+        for k in ["text", "body", "t"] {
+            if let Some(raw_t) = find_field(fields, k) {
+                if let Some(s) = decode_ck_string(raw_t) {
+                    out.text = Some(s);
+                    break;
+                }
+            }
+        }
+    }
     if matches!(out.associated_message_type, Some(2006) | Some(3006)) {
         if out.associated_message_emoji.is_none() {
             for k in ["ame", "associatedMessageEmoji"] {
@@ -437,6 +506,11 @@ pub fn decode_message_v3_record(
         if out.associated_message_emoji.is_none() {
             if let Some(ref text) = out.text {
                 out.associated_message_emoji = extract_tapback_emoji_from_text(text);
+            }
+        }
+        if out.associated_message_emoji.is_none() {
+            if let Some(ref attr) = out.attributed {
+                out.associated_message_emoji = extract_tapback_emoji_from_text(&attr.text);
             }
         }
     }
@@ -459,13 +533,24 @@ fn looks_like_tapback_emoji(b: &[u8]) -> Option<String> {
 }
 
 /// Extract the custom emoji from Apple's localized tapback fallback text
-/// (`"Reacted <emoji> to ..."` or `"Removed <emoji> from ..."`).
+/// (`"Reacted <emoji> to ..."`, `"Reacted with <emoji> to ..."`,
+/// `"Removed <emoji> from ..."`, `"Removed a <emoji> from ..."`, or
+/// `"Removed an <emoji> from ..."`).
 pub fn extract_tapback_emoji_from_text(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    for (prefix, sep) in [("Reacted ", " to "), ("Removed ", " from ")] {
+    for (prefix, sep) in [
+        ("Reacted with ", " to "),
+        ("Reacted ", " to "),
+        ("Removed an ", " from "),
+        ("Removed a ", " from "),
+        ("Removed ", " from "),
+    ] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             if let Some(idx) = rest.find(sep) {
-                let candidate = rest[..idx].trim();
+                let mut candidate = rest[..idx].trim();
+                if let Some(stripped) = candidate.strip_suffix(" reaction") {
+                    candidate = stripped.trim();
+                }
                 if !candidate.is_empty() && candidate.len() <= 32 {
                     return Some(candidate.to_string());
                 }
@@ -923,7 +1008,7 @@ pub fn decode_message_update_record(
         out.proto_bytes = Some(inner);
     }
     if out.edited_text.is_none() {
-        for k in ["editedBody", "eb", "text"] {
+        for k in ["editedBody", "eb", "text", "messageSummaryInfo", "msi"] {
             if let Some(raw_eb) = find_field(fields, k) {
                 if let Some(t) = decode_edited_body_bytes(raw_eb, out.message_guid.as_deref()) {
                     out.edited_text = Some(t);
@@ -936,17 +1021,62 @@ pub fn decode_message_update_record(
     Ok(out)
 }
 
+fn extract_latest_edit_from_plist(val: &plist::Value, depth: usize) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    match val {
+        plist::Value::Data(b) => crate::nsarchive::parse_attributed_body(b)
+            .ok()
+            .map(|a| a.text.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        plist::Value::Array(arr) => {
+            // Edit history arrays are chronologically ordered; take the latest non-empty revision.
+            for item in arr.iter().rev() {
+                if let Some(t) = extract_latest_edit_from_plist(item, depth + 1) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        plist::Value::Dictionary(d) => {
+            for k in ["t", "text", "eb", "editedBody", "ec", "ec_0", "0"] {
+                if let Some(v) = d.get(k) {
+                    if let Some(s) = v.as_string().map(str::trim).filter(|s| !s.is_empty()) {
+                        return Some(s.to_owned());
+                    }
+                    if let Some(t) = extract_latest_edit_from_plist(v, depth + 1) {
+                        return Some(t);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn decode_edited_body_bytes(bytes: &[u8], msg_guid: Option<&str>) -> Option<String> {
-    if let Ok(attr) = crate::nsarchive::parse_streamtyped_attributed_string(bytes) {
+    if let Ok(attr) = crate::nsarchive::parse_attributed_body(bytes) {
         let t = attr.text.trim();
         if !t.is_empty() {
             return Some(t.to_string());
         }
     }
+    if bytes.starts_with(b"bplist00") || bytes.starts_with(&[0x1f, 0x8b]) {
+        let inflated = decode_msgproto(bytes).unwrap_or_else(|_| bytes.to_vec());
+        if let Ok(val) = plist::from_bytes::<plist::Value>(&inflated) {
+            if let Some(t) = extract_latest_edit_from_plist(&val, 0) {
+                if msg_guid.is_none_or(|g| !g.eq_ignore_ascii_case(&t)) {
+                    return Some(t);
+                }
+            }
+        }
+    }
     if let Ok(nested) = parse_wire(bytes) {
         for f in nested {
             if let WireValue::Bytes(sub) = f.value {
-                if let Ok(attr) = crate::nsarchive::parse_streamtyped_attributed_string(sub) {
+                if let Ok(attr) = crate::nsarchive::parse_attributed_body(sub) {
                     let t = attr.text.trim();
                     if !t.is_empty() {
                         return Some(t.to_string());
@@ -1156,5 +1286,115 @@ mod tests {
         let u_ret = decode_message_update_record("u2", &[("proto001".into(), ret)]).unwrap();
         assert_eq!(u_ret.message_guid.as_deref(), Some("MSG-1"));
         assert!(u_ret.is_retract);
+    }
+
+    #[test]
+    fn rich_nskeyed_attributed_body_custom_emoji_removals_and_edit_history() {
+        use std::collections::BTreeMap;
+
+        // 1. Uncompressed msgProto with NSKeyedArchiver attributedBody (field 4) and
+        //    only U+FFFC placeholder in field 3 -> preserves rich text + attachment GUID!
+        let mut attrs_att = BTreeMap::new();
+        attrs_att.insert(
+            "__kIMFileTransferGUIDAttributeName".into(),
+            "at_0_AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE".into(),
+        );
+        let mut attrs_bold = BTreeMap::new();
+        attrs_bold.insert("__kIMTextBoldAttributeName".into(), "1".into());
+        attrs_bold.insert("__kIMLinkAttributeName".into(), "https://enclave.dev".into());
+        let nskeyed = crate::nsarchive::encode_nskeyed_attributed_string(
+            "\u{fffc}Check enclave.dev",
+            &[
+                crate::nsarchive::StreamtypedAttributeRun {
+                    location: 0,
+                    length: 1,
+                    attributes: attrs_att,
+                },
+                crate::nsarchive::StreamtypedAttributeRun {
+                    location: 1,
+                    length: 17,
+                    attributes: attrs_bold,
+                },
+            ],
+        );
+        let mut raw_proto = vec![0x0a, 0x04, b'M', b'S', b'G', b'9'];
+        let f3 = "\u{fffc}".as_bytes();
+        raw_proto.push(0x1a);
+        raw_proto.push(f3.len() as u8);
+        raw_proto.extend_from_slice(f3);
+        raw_proto.push(0x22);
+        let mut len = nskeyed.len();
+        while len >= 0x80 {
+            raw_proto.push((len as u8 & 0x7f) | 0x80);
+            len >>= 7;
+        }
+        raw_proto.push(len as u8);
+        raw_proto.extend_from_slice(&nskeyed);
+
+        // Uncompressed msgproto_attributed and msgproto_text both succeed!
+        assert!(msgproto_attributed(&raw_proto).unwrap().is_some());
+        assert_eq!(
+            msgproto_text(&raw_proto).unwrap().as_deref(),
+            Some("\u{fffc}Check enclave.dev")
+        );
+        let parsed = decode_message_v3_record("rec9", &[("msgProto".into(), raw_proto)]).unwrap();
+        assert_eq!(parsed.text.as_deref(), Some("\u{fffc}Check enclave.dev"));
+        assert_eq!(
+            parsed.attachment_guids,
+            vec!["at_0_AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE".to_string()]
+        );
+        let spans = parsed.attributed.as_ref().unwrap().rich_spans();
+        assert!(spans
+            .iter()
+            .any(|s| s.bold && s.link.as_deref() == Some("https://enclave.dev")));
+
+        // 2. Custom emoji tapback add (2006) & remove (3006) with optional articles.
+        assert_eq!(
+            extract_tapback_emoji_from_text("Reacted 🔥 to “hi”").as_deref(),
+            Some("🔥")
+        );
+        assert_eq!(
+            extract_tapback_emoji_from_text("Reacted with 🚀 to “hi”").as_deref(),
+            Some("🚀")
+        );
+        assert_eq!(
+            extract_tapback_emoji_from_text("Removed 🔥 from “hi”").as_deref(),
+            Some("🔥")
+        );
+        assert_eq!(
+            extract_tapback_emoji_from_text("Removed a 🔥 from “hi”").as_deref(),
+            Some("🔥")
+        );
+        assert_eq!(
+            extract_tapback_emoji_from_text("Removed an 🍎 from “hi”").as_deref(),
+            Some("🍎")
+        );
+        assert_eq!(
+            extract_tapback_emoji_from_text("Removed a 🎉 reaction from “hi”").as_deref(),
+            Some("🎉")
+        );
+
+        // 3. Edit history bplist (`ec` array of attributedBody revisions) extracts latest text.
+        let rev1 = crate::nsarchive::encode_nskeyed_attributed_string("First edit", &[]);
+        let rev2 = crate::nsarchive::encode_nskeyed_attributed_string("Final edit", &[]);
+        let mut msi = plist::Dictionary::new();
+        let mut ec = plist::Dictionary::new();
+        ec.insert(
+            "0".into(),
+            plist::Value::Array(vec![plist::Value::Data(rev1), plist::Value::Data(rev2)]),
+        );
+        msi.insert("ec".into(), plist::Value::Dictionary(ec));
+        let mut msi_bytes = Vec::new();
+        plist::to_writer_binary(&mut msi_bytes, &plist::Value::Dictionary(msi)).unwrap();
+        let upd = decode_message_update_record(
+            "u-hist",
+            &[
+                ("guid".into(), b"MSG-HIST-1".to_vec()),
+                ("msi".into(), msi_bytes),
+            ],
+        )
+        .unwrap();
+        assert_eq!(upd.message_guid.as_deref(), Some("MSG-HIST-1"));
+        assert_eq!(upd.edited_text.as_deref(), Some("Final edit"));
     }
 }

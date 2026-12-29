@@ -21,7 +21,12 @@
 //!   per-chat background/wallpaper sync commands.
 
 use crate::error::{IMessageError, Result};
-use crate::message_ops::{build_balloon, BalloonPayload, ExtensionApp, UrlPreviewPayload};
+use crate::message_ops::{
+    build_balloon, AttachmentXml, BalloonPayload, ExtensionApp, UrlPreviewPayload,
+};
+
+/// Maximum embedded balloon preview image size accepted during fallback extraction (2 MiB).
+const MAX_BALLOON_FALLBACK_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Verified macOS 26.5.2 `IMSharedUtilities` balloon bundle identifiers.
 pub const BALLOON_URL: &str = "com.apple.messages.URLBalloonProvider";
@@ -41,6 +46,39 @@ pub const BALLOON_POLLS: &str =
     "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.messages.PollsExtension";
 pub const BALLOON_COLLABORATION: &str =
     "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.SharedWithYou.CollaborationExtension";
+pub const BALLOON_PLUGIN_PREFIX: &str = "com.apple.messages.MSMessageExtensionBalloonPlugin:";
+pub const BALLOON_STICKER_PREFIX: &str = "com.apple.messages.StickerBrowser";
+
+/// Returns `true` when `bundle_id` identifies an iMessage app extension plugin.
+pub fn is_plugin_bundle_id(bundle_id: &str) -> bool {
+    bundle_id.starts_with(BALLOON_PLUGIN_PREFIX)
+}
+
+/// Returns `true` when `bundle_id` identifies a sticker/memoji balloon extension.
+pub fn is_sticker_bundle_id(bundle_id: &str) -> bool {
+    let lower = bundle_id.to_ascii_lowercase();
+    bundle_id.starts_with(BALLOON_STICKER_PREFIX)
+        || lower.contains("sticker")
+        || lower.contains("animoji")
+        || lower.contains("memoji")
+}
+
+/// Graceful fallback metadata extracted from any iMessage balloon (rich links,
+/// audio/photo/sticker balloons, or third-party `MSMessageExtensionBalloonPlugin`
+/// payloads), even when `bp` is absent, flat, or partially malformed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BalloonFallbackMetadata {
+    pub bundle_id: String,
+    pub app_name: Option<String>,
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub summary: Option<String>,
+    pub url: Option<String>,
+    pub accessibility_label: Option<String>,
+    pub image_data: Option<Vec<u8>>,
+    pub attachments: Vec<AttachmentXml>,
+    pub fallback_text: Option<String>,
+}
 
 /// Check-In (`SafetyMonitor`) balloon payload matching
 /// `BlastDoorSafetyMonitorGroupFields` (`index`, `participantID`,
@@ -454,14 +492,312 @@ pub fn parse_transcript_background_command(bytes: &[u8]) -> Result<TranscriptBac
     })
 }
 
+fn extract_first_http_url(text: &str) -> Option<String> {
+    for tok in text.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';'));
+        if cleaned.starts_with("https://") || cleaned.starts_with("http://") {
+            return Some(cleaned.to_owned());
+        }
+    }
+    None
+}
+
+fn clean_balloon_text(text: &str) -> Option<String> {
+    let stripped = text.replace('\u{fffc}', "");
+    let trimmed = stripped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn find_nested_string(val: &plist::Value, keys: &[&str], depth: usize) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    match val {
+        plist::Value::Dictionary(d) => {
+            for k in keys {
+                if let Some(v) = d.get(*k) {
+                    if let Some(s) = v.as_string().map(str::trim).filter(|s| !s.is_empty()) {
+                        return Some(s.to_owned());
+                    }
+                    if let Some(sub_d) = v.as_dictionary() {
+                        if let Some(rel) = sub_d
+                            .get("NS.relative")
+                            .or_else(|| sub_d.get("URL"))
+                            .and_then(plist::Value::as_string)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(rel.to_owned());
+                        }
+                    }
+                }
+            }
+            for v in d.values() {
+                if matches!(v, plist::Value::Dictionary(_) | plist::Value::Array(_)) {
+                    if let Some(found) = find_nested_string(v, keys, depth + 1) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        plist::Value::Array(arr) => {
+            for item in arr.iter().take(32) {
+                if let Some(found) = find_nested_string(item, keys, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_nested_image_bytes(val: &plist::Value, depth: usize) -> Option<Vec<u8>> {
+    find_nested_image_bytes_inner(val, false, depth)
+}
+
+fn find_nested_image_bytes_inner(
+    val: &plist::Value,
+    in_image_field: bool,
+    depth: usize,
+) -> Option<Vec<u8>> {
+    if depth > 6 {
+        return None;
+    }
+    match val {
+        plist::Value::Data(b) => {
+            if in_image_field && !b.is_empty() && b.len() <= MAX_BALLOON_FALLBACK_IMAGE_BYTES {
+                return Some(b.clone());
+            }
+            None
+        }
+        plist::Value::Array(arr) => {
+            for item in arr.iter().take(16) {
+                if let Some(b) = find_nested_image_bytes_inner(item, in_image_field, depth + 1) {
+                    return Some(b);
+                }
+            }
+            None
+        }
+        plist::Value::Dictionary(d) => {
+            const IMAGE_KEYS: &[&str] = &[
+                "image",
+                "alternateImages",
+                "imageMetadata",
+                "icon",
+                "icons",
+                "iconMetadata",
+                "artwork",
+                "imageData",
+                "mediaData",
+            ];
+            const DATA_KEYS: &[&str] = &["data", "NS.data", "_data", "imageData", "mediaData"];
+
+            for k in IMAGE_KEYS {
+                if let Some(sub) = d.get(*k) {
+                    if let Some(b) = find_nested_image_bytes_inner(sub, true, depth + 1) {
+                        return Some(b);
+                    }
+                }
+            }
+            if in_image_field {
+                for k in DATA_KEYS {
+                    if let Some(sub) = d.get(*k) {
+                        if let Some(b) = find_nested_image_bytes_inner(sub, true, depth + 1) {
+                            return Some(b);
+                        }
+                    }
+                }
+            }
+            for (k, sub) in d {
+                if IMAGE_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                if matches!(sub, plist::Value::Dictionary(_) | plist::Value::Array(_)) {
+                    if let Some(b) =
+                        find_nested_image_bytes_inner(sub, in_image_field, depth + 1)
+                    {
+                        return Some(b);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Decode a `com.apple.messages.URLBalloonProvider` (`LPLinkMetadata`) balloon
+/// with graceful fallback so missing, non-keyed, or partially malformed `bp`
+/// payloads never fail or render blank.
+pub fn parse_url_preview_with_fallback(balloon: &BalloonPayload) -> UrlPreviewPayload {
+    let bp_dict = decode_bp_dict(balloon).ok();
+    let bp_val = bp_dict.as_ref().map(|d| plist::Value::Dictionary(d.clone()));
+
+    if let Ok(mut parsed) = crate::message_ops::parse_url_preview(balloon) {
+        if parsed.url.trim().is_empty() {
+            parsed.url = extract_first_http_url(&balloon.text)
+                .or_else(|| clean_balloon_text(&balloon.text))
+                .unwrap_or_default();
+        }
+        if let Some(ref val) = bp_val {
+            if parsed.title.is_none() {
+                parsed.title = find_nested_string(val, &["title", "name", "caption"], 0);
+            }
+            if parsed.summary.is_none() {
+                parsed.summary =
+                    find_nested_string(val, &["summary", "description", "subtitle"], 0);
+            }
+            if parsed.site_name.is_none() {
+                parsed.site_name = find_nested_string(val, &["siteName", "site_name"], 0);
+            }
+            if parsed.image_data.is_none() {
+                parsed.image_data = find_nested_image_bytes(val, 0);
+            }
+        }
+        return parsed;
+    }
+
+    let url = bp_val
+        .as_ref()
+        .and_then(|v| find_nested_string(v, &["URL", "originalURL", "url", "shareURL"], 0))
+        .or_else(|| extract_first_http_url(&balloon.text))
+        .or_else(|| clean_balloon_text(&balloon.text))
+        .unwrap_or_default();
+    let original_url = bp_val
+        .as_ref()
+        .and_then(|v| find_nested_string(v, &["originalURL", "URL", "url"], 0));
+    let title = bp_val
+        .as_ref()
+        .and_then(|v| find_nested_string(v, &["title", "name", "caption"], 0));
+    let summary = bp_val
+        .as_ref()
+        .and_then(|v| find_nested_string(v, &["summary", "description", "subtitle"], 0));
+    let site_name = bp_val
+        .as_ref()
+        .and_then(|v| find_nested_string(v, &["siteName", "site_name"], 0));
+    let image_data = bp_val.as_ref().and_then(|v| find_nested_image_bytes(v, 0));
+
+    UrlPreviewPayload {
+        url,
+        original_url,
+        title,
+        summary,
+        site_name,
+        image_data,
+        participants: balloon.participants.clone(),
+        group_id: balloon.sender_guid.clone(),
+        group_name: balloon.group_name.clone(),
+    }
+}
+
+/// Extract graceful fallback metadata from any iMessage balloon (rich links,
+/// photo/audio/sticker balloons, or third-party `MSMessageExtensionBalloonPlugin`
+/// extensions). Never fails or panics on missing or malformed `bp` data.
+pub fn extract_balloon_fallback_metadata(balloon: &BalloonPayload) -> BalloonFallbackMetadata {
+    let bp_val = decode_bp_dict(balloon).ok().map(plist::Value::Dictionary);
+    let attachments = balloon.attachments();
+    let app_name = (!balloon.app.name.trim().is_empty()).then(|| balloon.app.name.trim().to_owned());
+    let text_fallback = clean_balloon_text(&balloon.text);
+
+    let title = bp_val.as_ref().and_then(|v| {
+        find_nested_string(
+            v,
+            &["title", "caption", "imageTitle", "question", "name"],
+            0,
+        )
+    });
+    let subtitle = bp_val.as_ref().and_then(|v| {
+        find_nested_string(
+            v,
+            &[
+                "subtitle",
+                "subcaption",
+                "secondarySubcaption",
+                "imageSubtitle",
+                "trailingCaption",
+                "siteName",
+            ],
+            0,
+        )
+    });
+    let summary = bp_val.as_ref().and_then(|v| {
+        find_nested_string(
+            v,
+            &[
+                "summaryText",
+                "summary",
+                "tertiarySubcaption",
+                "trailingSubcaption",
+                "description",
+                "memo",
+            ],
+            0,
+        )
+    });
+    let url = bp_val
+        .as_ref()
+        .and_then(|v| find_nested_string(v, &["URL", "url", "originalURL", "shareURL"], 0))
+        .or_else(|| extract_first_http_url(&balloon.text));
+    let accessibility_label = bp_val
+        .as_ref()
+        .and_then(|v| find_nested_string(v, &["accessibilityLabel", "accessibility_label"], 0))
+        .or_else(|| {
+            attachments
+                .iter()
+                .find_map(|a| a.audio_transcription.clone())
+        });
+    let image_data = bp_val.as_ref().and_then(|v| find_nested_image_bytes(v, 0));
+
+    let fallback_text = text_fallback
+        .or_else(|| title.clone())
+        .or_else(|| summary.clone())
+        .or_else(|| subtitle.clone())
+        .or_else(|| url.clone())
+        .or_else(|| accessibility_label.clone())
+        .or_else(|| {
+            attachments
+                .first()
+                .map(|a| a.name.clone())
+                .filter(|n| !n.is_empty())
+        })
+        .or_else(|| app_name.clone());
+
+    BalloonFallbackMetadata {
+        bundle_id: balloon.app.bundle_id.clone(),
+        app_name,
+        title,
+        subtitle,
+        summary,
+        url,
+        accessibility_label,
+        image_data,
+        attachments,
+        fallback_text,
+    }
+}
+
+/// Classify an incoming [`BalloonPayload`] without ever returning an error;
+/// malformed or missing `bp` data falls back cleanly to [`ParsedBalloon::Unknown`]
+/// (or text-based [`ParsedBalloon::UrlPreview`] for URL balloons).
+pub fn classify_balloon_graceful(balloon: &BalloonPayload) -> ParsedBalloon {
+    classify_balloon(balloon).unwrap_or_else(|_| ParsedBalloon::Unknown(balloon.clone()))
+}
+
 /// Classify and decode an incoming [`BalloonPayload`] into its typed variant.
+///
+/// Degrades gracefully on missing or malformed `bp` payloads for URL previews
+/// and first-party balloons so messages never fail to decode or render blank.
 pub fn classify_balloon(balloon: &BalloonPayload) -> Result<ParsedBalloon> {
     match balloon.app.bundle_id.as_str() {
-        BALLOON_URL => Ok(ParsedBalloon::UrlPreview(
-            crate::message_ops::parse_url_preview(balloon)?,
-        )),
+        BALLOON_URL => Ok(ParsedBalloon::UrlPreview(parse_url_preview_with_fallback(
+            balloon,
+        ))),
         BALLOON_SAFETY_MONITOR => {
-            let d = decode_bp_dict(balloon)?;
+            let Ok(d) = decode_bp_dict(balloon) else {
+                return Ok(ParsedBalloon::Unknown(balloon.clone()));
+            };
             let get_s = |k: &str| d.get(k).and_then(plist::Value::as_string).unwrap_or_default().to_owned();
             Ok(ParsedBalloon::CheckIn(CheckInPayload {
                 index: d.get("index").and_then(plist::Value::as_unsigned_integer).unwrap_or(0) as u32,
@@ -477,7 +813,9 @@ pub fn classify_balloon(balloon: &BalloonPayload) -> Result<ParsedBalloon> {
             }))
         }
         BALLOON_POLLS => {
-            let d = decode_bp_dict(balloon)?;
+            let Ok(d) = decode_bp_dict(balloon) else {
+                return Ok(ParsedBalloon::Unknown(balloon.clone()));
+            };
             let options = d
                 .get("options")
                 .and_then(plist::Value::as_array)
@@ -508,7 +846,9 @@ pub fn classify_balloon(balloon: &BalloonPayload) -> Result<ParsedBalloon> {
             }))
         }
         BALLOON_FIND_MY => {
-            let d = decode_bp_dict(balloon)?;
+            let Ok(d) = decode_bp_dict(balloon) else {
+                return Ok(ParsedBalloon::Unknown(balloon.clone()));
+            };
             Ok(ParsedBalloon::FindMy(FindMyLocationPayload {
                 latitude_e6: d.get("latE6").and_then(plist::Value::as_signed_integer).unwrap_or(0),
                 longitude_e6: d.get("lonE6").and_then(plist::Value::as_signed_integer).unwrap_or(0),
@@ -518,7 +858,9 @@ pub fn classify_balloon(balloon: &BalloonPayload) -> Result<ParsedBalloon> {
             }))
         }
         BALLOON_COLLABORATION => {
-            let d = decode_bp_dict(balloon)?;
+            let Ok(d) = decode_bp_dict(balloon) else {
+                return Ok(ParsedBalloon::Unknown(balloon.clone()));
+            };
             Ok(ParsedBalloon::Collaboration(CollaborationPayload {
                 share_url: d.get("shareURL").and_then(plist::Value::as_string).unwrap_or_default().to_owned(),
                 title: d
@@ -531,7 +873,9 @@ pub fn classify_balloon(balloon: &BalloonPayload) -> Result<ParsedBalloon> {
             }))
         }
         BALLOON_BUSINESS_CHAT => {
-            let d = decode_bp_dict(balloon)?;
+            let Ok(d) = decode_bp_dict(balloon) else {
+                return Ok(ParsedBalloon::Unknown(balloon.clone()));
+            };
             Ok(ParsedBalloon::BusinessChat(BusinessChatPayload {
                 business_uri: d.get("bizURI").and_then(plist::Value::as_string).unwrap_or_default().to_owned(),
                 intent_id: d.get("intentID").and_then(plist::Value::as_string).map(str::to_owned),
@@ -544,7 +888,9 @@ pub fn classify_balloon(balloon: &BalloonPayload) -> Result<ParsedBalloon> {
             }))
         }
         BALLOON_ASK_TO_BUY => {
-            let d = decode_bp_dict(balloon)?;
+            let Ok(d) = decode_bp_dict(balloon) else {
+                return Ok(ParsedBalloon::Unknown(balloon.clone()));
+            };
             Ok(ParsedBalloon::AskToBuy(AskToBuyPayload {
                 request_id: d.get("requestID").and_then(plist::Value::as_string).unwrap_or_default().to_owned(),
                 title: d
@@ -669,5 +1015,149 @@ mod tests {
         };
         let bg_wire = build_transcript_background_command(&bg).unwrap();
         assert_eq!(parse_transcript_background_command(&bg_wire).unwrap(), bg);
+    }
+
+    #[test]
+    fn url_preview_plugin_sticker_and_malformed_balloon_fallbacks() {
+        use crate::message_ops::{build_url_preview, render_attachment_xml};
+
+        // 1. Standard URLBalloonProvider LPLinkMetadata roundtrip
+        let preview = UrlPreviewPayload {
+            url: "https://example.com/article".into(),
+            original_url: Some("https://ex.co/1".into()),
+            title: Some("Example Article".into()),
+            summary: Some("A short summary".into()),
+            site_name: Some("Example".into()),
+            image_data: Some(b"\x89PNG\r\n\x1a\nimg".to_vec()),
+            participants: vec!["mailto:a@example.com".into()],
+            group_id: None,
+            group_name: None,
+        };
+        let wire = build_url_preview(&preview).unwrap();
+        let parsed = classify_balloon(&parse_balloon(&wire).unwrap()).unwrap();
+        assert_eq!(parsed, ParsedBalloon::UrlPreview(preview));
+
+        // 2. Malformed / missing bp on URLBalloonProvider falls back to text URL without error
+        let broken_url_balloon = BalloonPayload {
+            app: ExtensionApp {
+                name: "URL".into(),
+                adam_id: None,
+                bundle_id: BALLOON_URL.into(),
+            },
+            text: "Check out https://rust-lang.org/learn today".into(),
+            xml: None,
+            participants: vec![],
+            sender_guid: None,
+            group_name: None,
+            balloon_part: Some(b"not-a-valid-bplist".to_vec()),
+        };
+        let ParsedBalloon::UrlPreview(fallback_url) =
+            classify_balloon(&broken_url_balloon).unwrap()
+        else {
+            panic!("expected UrlPreview fallback");
+        };
+        assert_eq!(fallback_url.url, "https://rust-lang.org/learn");
+
+        // 3. Third-party MSMessageExtensionBalloonPlugin fallback metadata extraction
+        let mut b = crate::nsarchive::NsKeyedArchiveBuilder::new();
+        let cap = b.add_string("Flight UA 42");
+        let sub = b.add_string("SFO -> NRT");
+        let sum = b.add_string("On time");
+        let url_uid = b.add_nsurl("https://flights.example.com/ua42");
+        let img = b.add_data(b"\x89PNG\r\n\x1a\nthumb");
+        let layout_cls = b.intern_class("MSMessageTemplateLayout", &["MSMessageLayout", "NSObject"]);
+        let layout_uid = b.add_object(
+            layout_cls,
+            vec![
+                ("caption".into(), crate::messages::BValue::Uid(cap)),
+                ("subcaption".into(), crate::messages::BValue::Uid(sub)),
+                ("image".into(), crate::messages::BValue::Uid(img)),
+            ],
+        );
+        let msg_cls = b.intern_class("MSMessage", &["NSObject"]);
+        let root = b.add_object(
+            msg_cls,
+            vec![
+                ("layout".into(), crate::messages::BValue::Uid(layout_uid)),
+                ("summaryText".into(), crate::messages::BValue::Uid(sum)),
+                ("URL".into(), crate::messages::BValue::Uid(url_uid)),
+            ],
+        );
+        let plugin_bp = crate::messages::gzip_compress(&b.finish(root)).unwrap();
+        let plugin_balloon = BalloonPayload {
+            app: ExtensionApp {
+                name: "FlightTracker".into(),
+                adam_id: Some(123456),
+                bundle_id: format!("{BALLOON_PLUGIN_PREFIX}ABCDE12345:com.example.flights"),
+            },
+            text: "\u{fffc}".into(),
+            xml: None,
+            participants: vec![],
+            sender_guid: None,
+            group_name: None,
+            balloon_part: Some(plugin_bp),
+        };
+        assert!(is_plugin_bundle_id(&plugin_balloon.app.bundle_id));
+        let meta = extract_balloon_fallback_metadata(&plugin_balloon);
+        assert_eq!(meta.app_name.as_deref(), Some("FlightTracker"));
+        assert_eq!(meta.title.as_deref(), Some("Flight UA 42"));
+        assert_eq!(meta.subtitle.as_deref(), Some("SFO -> NRT"));
+        assert_eq!(meta.summary.as_deref(), Some("On time"));
+        assert_eq!(meta.url.as_deref(), Some("https://flights.example.com/ua42"));
+        assert_eq!(meta.image_data.as_deref(), Some(&b"\x89PNG\r\n\x1a\nthumb"[..]));
+        assert_eq!(meta.fallback_text.as_deref(), Some("Flight UA 42"));
+
+        // 4. Sticker/Audio balloon with XML <FILE .../> attachment and missing bp
+        let mut att = AttachmentXml::audio_message(
+            "https://cvws.icloud-content.com/voice".into(),
+            "OWNER".into(),
+            vec![0x81; 21],
+            [0x22; 32],
+            4096,
+        );
+        att.audio_transcription = Some("See you at five".into());
+        let sticker_balloon = BalloonPayload {
+            app: ExtensionApp {
+                name: "Stickers".into(),
+                adam_id: None,
+                bundle_id: format!("{BALLOON_STICKER_PREFIX}:com.apple.StickerKit"),
+            },
+            text: "\u{fffc}".into(),
+            xml: Some(render_attachment_xml(&[att], None)),
+            participants: vec![],
+            sender_guid: None,
+            group_name: None,
+            balloon_part: None,
+        };
+        assert!(is_sticker_bundle_id(&sticker_balloon.app.bundle_id));
+        let smeta = extract_balloon_fallback_metadata(&sticker_balloon);
+        assert_eq!(smeta.attachments.len(), 1);
+        assert_eq!(smeta.accessibility_label.as_deref(), Some("See you at five"));
+        assert_eq!(smeta.fallback_text.as_deref(), Some("See you at five"));
+
+        // 5. Missing/corrupt bp on first-party CheckIn/Poll degrades to Unknown without error
+        for bid in [BALLOON_SAFETY_MONITOR, BALLOON_POLLS, BALLOON_FIND_MY] {
+            let malformed = BalloonPayload {
+                app: ExtensionApp {
+                    name: "FirstParty".into(),
+                    adam_id: None,
+                    bundle_id: bid.into(),
+                },
+                text: "Fallback caption".into(),
+                xml: None,
+                participants: vec![],
+                sender_guid: None,
+                group_name: None,
+                balloon_part: Some(vec![0xde, 0xad, 0xbe, 0xef]),
+            };
+            assert!(matches!(
+                classify_balloon(&malformed).unwrap(),
+                ParsedBalloon::Unknown(_)
+            ));
+            assert_eq!(
+                extract_balloon_fallback_metadata(&malformed).fallback_text.as_deref(),
+                Some("Fallback caption")
+            );
+        }
     }
 }
