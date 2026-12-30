@@ -2818,22 +2818,31 @@ impl Confirm5032Tracker {
 }
 
 /// Deduplicate `targets` by `push_token` (skipping `own_token` and empty tokens),
-/// preferring the entry with the highest cryptographic capability (`tetra` > `ngm` > `pair`).
+/// preferring the entry with the highest cryptographic capability (`tetra` > `ngm` > `pair`)
+/// and, at equal capability, preferring the entry whose `participant` matches
+/// `preferred_self_handle` (`tP == sP`) over any `self_alias`.
 ///
-/// Prevents double-sealing and double-ratcheting when the same physical device is
-/// returned under multiple queried aliases (e.g., `mailto:` + `tel:` on an iPhone).
-fn deduplicate_targets<'a>(
+/// Prevents both double-sealing and `sP != tP` self-sync mismatches when Apple's
+/// alphabetically sorted `id-query` plist returns `mailto:` aliases before `tel:`.
+fn deduplicate_targets_for_sender<'a>(
     targets: &'a [DeviceTarget],
     own_token: &[u8],
+    preferred_self_handle: Option<&str>,
 ) -> Vec<&'a DeviceTarget> {
-    let rank = |t: &DeviceTarget| -> u8 {
-        if t.tetra.is_some() {
+    let preferred = preferred_self_handle
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rank = |t: &DeviceTarget| -> (u8, bool) {
+        let cap = if t.tetra.is_some() {
             3
         } else if t.ngm.is_some() {
             2
         } else {
             1
-        }
+        };
+        let matches_preferred =
+            preferred.is_some_and(|h| t.participant.trim().eq_ignore_ascii_case(h));
+        (cap, matches_preferred)
     };
     let mut out: Vec<&'a DeviceTarget> = Vec::with_capacity(targets.len());
     let mut index_by_token: HashMap<&'a [u8], usize> = HashMap::new();
@@ -3157,10 +3166,15 @@ impl Messenger {
                 .any(|a| u.eq_ignore_ascii_case(a.trim()))
     }
 
-    /// Build the deduplicated `id-query` URI list for an outbound send:
-    /// `recipients` plus `self_handle` and all `self_aliases`.
+    /// Build the deduplicated `id-query` URI list for an outbound Madrid send:
+    /// `recipients` plus `self_handle`.
+    ///
+    /// Deliberately excludes unrelated `self_aliases`: on Apple's Madrid protocol,
+    /// `c = 100` carbon-copy reflections require `tP == sP` (`self_handle`), while
+    /// sending `sP != tP` to a `self_alias` causes iOS `imagent` to treat the packet
+    /// as an incoming message from `sP` in a self-chat with a lock-screen alert.
     pub fn build_send_query_uris(&self, recipients: &[String]) -> Vec<String> {
-        let mut uris = Vec::with_capacity(recipients.len() + 1 + self.self_aliases.len());
+        let mut uris = Vec::with_capacity(recipients.len() + 1);
         let mut push_unique = |raw: &str| {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -3177,10 +3191,48 @@ impl Messenger {
             push_unique(r);
         }
         push_unique(&self.self_handle);
+        uris
+    }
+
+    /// Build the deduplicated `id-query` URI list across `self_handle` and all
+    /// configured `self_aliases` (for non-Madrid self-device discovery such as
+    /// `com.apple.private.alloy.sms` Text Message Forwarding).
+    fn build_self_query_uris(&self) -> Vec<String> {
+        let mut uris = Vec::with_capacity(1 + self.self_aliases.len());
+        let mut push_unique = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if !uris
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
+                uris.push(trimmed.to_owned());
+            }
+        };
+        push_unique(&self.self_handle);
         for a in &self.self_aliases {
             push_unique(a);
         }
         uris
+    }
+
+    /// Return `true` when `target` is an own sibling target addressed to a
+    /// secondary `self_alias` (`tP != sP`) that is not explicitly listed in
+    /// `allowed_uris`. Sending a Madrid `c = 100` packet to such a target causes
+    /// iOS to misclassify the reflection as an incoming self-chat message.
+    fn is_mismatched_self_alias_target(
+        &self,
+        target: &DeviceTarget,
+        allowed_uris: &[String],
+    ) -> bool {
+        let tp = target.participant.trim();
+        self.is_self_handle(tp)
+            && !tp.eq_ignore_ascii_case(self.self_handle.trim())
+            && !allowed_uris
+                .iter()
+                .any(|u| u.trim().eq_ignore_ascii_case(tp))
     }
 
     /// Override the peer-cache TTL before cached `id-query` device targets are
@@ -3537,11 +3589,18 @@ impl Messenger {
     ) -> Result<Vec<SentEnvelope>> {
         let inner = msg.to_inner_payload()?;
         let uuid_bytes = parse_uuid_bytes(&msg.id).unwrap_or_else(|_| random_uuid().0);
+        let own_token = self.courier.token().to_vec();
+        let filtered_targets: Vec<DeviceTarget> =
+            deduplicate_targets_for_sender(targets, &own_token, Some(&self.self_handle))
+                .into_iter()
+                .filter(|t| !self.is_mismatched_self_alias_target(t, &msg.participants))
+                .cloned()
+                .collect();
         self.send_encrypted_command_on_topic_detailed(
             TOPIC_MADRID,
             100,
             &uuid_bytes,
-            targets,
+            &filtered_targets,
             true,
             &[],
             |_| Ok(Some(inner.clone())),
@@ -3556,7 +3615,14 @@ impl Messenger {
         recipients: &[String],
         targets: &[DeviceTarget],
     ) -> Result<(usize, usize)> {
-        let deduped = deduplicate_targets(targets, self.courier.token());
+        let deduped: Vec<&DeviceTarget> = deduplicate_targets_for_sender(
+            targets,
+            self.courier.token(),
+            Some(&self.self_handle),
+        )
+        .into_iter()
+        .filter(|t| !self.is_mismatched_self_alias_target(t, recipients))
+        .collect();
         let mut peer_count = 0usize;
         let mut self_count = 0usize;
         for t in &deduped {
@@ -3939,7 +4005,7 @@ impl Messenger {
             .collect();
         participants.sort();
         participants.dedup();
-        participants.retain(|p| p != &self.self_handle);
+        participants.retain(|p| !self.is_self_handle(p));
         participants.push(self.self_handle.clone());
         participants
     }
@@ -4735,13 +4801,15 @@ impl Messenger {
         &mut self,
         signer: &IdSigningKey<'_>,
     ) -> Result<Vec<DeviceTarget>> {
-        let uris = self.build_send_query_uris(&[]);
+        let uris = self.build_self_query_uris();
         let raw = self.query_devices_for_service(TOPIC_SMS_RELAY, TOPIC_MADRID, &uris, signer)?;
         let own_tok = self.courier.token().to_vec();
-        Ok(deduplicate_targets(&raw, &own_tok)
-            .into_iter()
-            .cloned()
-            .collect())
+        Ok(
+            deduplicate_targets_for_sender(&raw, &own_tok, Some(&self.self_handle))
+                .into_iter()
+                .cloned()
+                .collect(),
+        )
     }
 
     /// Probe live Text Message Forwarding readiness by checking APNs topic
@@ -4774,7 +4842,11 @@ impl Messenger {
         device_name: Option<&str>,
         relay_targets: &[DeviceTarget],
     ) -> Result<String> {
-        let deduped = deduplicate_targets(relay_targets, self.courier.token());
+        let deduped = deduplicate_targets_for_sender(
+            relay_targets,
+            self.courier.token(),
+            Some(&self.self_handle),
+        );
         if deduped.is_empty() {
             return Err(IMessageError::Protocol(
                 "cannot request SMS Text Message Forwarding: no paired iPhone found on \
@@ -4819,7 +4891,11 @@ impl Messenger {
         msg: &crate::sms_reg::OutgoingSmsMessage,
         relay_targets: &[DeviceTarget],
     ) -> Result<String> {
-        let deduped = deduplicate_targets(relay_targets, self.courier.token());
+        let deduped = deduplicate_targets_for_sender(
+            relay_targets,
+            self.courier.token(),
+            Some(&self.self_handle),
+        );
         if deduped.is_empty() {
             return Err(IMessageError::Protocol(
                 "cannot send SMS/MMS: iPhone Text Message Forwarding is not paired \
@@ -4860,7 +4936,11 @@ impl Messenger {
         guid: &str,
         relay_targets: &[DeviceTarget],
     ) -> Result<()> {
-        let deduped = deduplicate_targets(relay_targets, self.courier.token());
+        let deduped = deduplicate_targets_for_sender(
+            relay_targets,
+            self.courier.token(),
+            Some(&self.self_handle),
+        );
         if deduped.is_empty() {
             return Ok(());
         }
@@ -5312,18 +5392,26 @@ impl Messenger {
             ));
         }
         let own_token = self.courier.token().to_vec();
+        let effective_sp: String = extras
+            .iter()
+            .find_map(|(k, v)| match (k.as_str(), v) {
+                ("sP", BValue::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.self_handle.clone());
         let mut by_proto: HashMap<&'static str, Vec<BValue>> = HashMap::new();
         let mut tokens_by_proto: HashMap<&'static str, Vec<Vec<u8>>> = HashMap::new();
         let mut staged_tetra: HashMap<Vec<u8>, TetraSessionStore<TetraSessionState>> =
             HashMap::new();
         let mut staged_ec_counters: HashMap<Vec<u8>, u32> = HashMap::new();
 
-        for target in deduplicate_targets(targets, &own_token) {
+        for target in deduplicate_targets_for_sender(targets, &own_token, Some(&effective_sp)) {
             let Some(inner_payload) = per_target_payload(target)? else {
                 continue;
             };
             let Some((proto, sealed)) = self.seal_for_target_on_topic_staged(
                 topic,
+                &effective_sp,
                 target,
                 &inner_payload,
                 &mut staged_tetra,
@@ -5428,6 +5516,7 @@ impl Messenger {
     fn seal_for_target_on_topic_staged(
         &self,
         topic: &str,
+        sender_uri: &str,
         target: &DeviceTarget,
         plaintext: &[u8],
         staged_tetra: &mut HashMap<Vec<u8>, TetraSessionStore<TetraSessionState>>,
@@ -5443,13 +5532,14 @@ impl Messenger {
                 };
                 let own_token = self.courier.token().to_vec();
                 let ids = TetraConversationIds {
-                    sender_uri: self.self_handle.as_bytes().to_vec(),
+                    sender_uri: sender_uri.as_bytes().to_vec(),
                     sender_push_token: own_token,
                     sender_id_pub: ngm.device_public_compact().to_vec(),
                     receiver_uri: target.participant.as_bytes().to_vec(),
                     receiver_push_token: target.push_token.clone(),
                     receiver_id_pub: bundle.id_pub.clone(),
                 };
+                let expected_send_dst = ids.conversation_dst();
                 let prekey_hash = crate::tetra::registration_hash(
                     &bundle.ecdh_pre,
                     &bundle.kem_pre,
@@ -5460,9 +5550,11 @@ impl Messenger {
                     let initial_store = match self.tetra_sessions.get(&target.push_token) {
                         Some(existing) => {
                             let mut cloned = existing.clone();
-                            if cloned.default_session().state.is_sender_initiated()
-                                && cloned.default_session().prekey_hash != prekey_hash
-                            {
+                            let needs_fresh = (cloned.default_session().state.is_sender_initiated()
+                                && cloned.default_session().prekey_hash != prekey_hash)
+                                || cloned.default_session().state.send_conversation_dst()
+                                    != expected_send_dst.as_slice();
+                            if needs_fresh {
                                 let fresh = TetraSessionState::from_sender(&ngm, bundle, &ids)?;
                                 cloned.promote_new(SessionEntry {
                                     prekey_hash,
@@ -6961,7 +7053,7 @@ pub fn build_receipt_envelope(
         )));
     }
     let uuid_bytes = parse_uuid_bytes(guid)?;
-    let dtl: Vec<BValue> = deduplicate_targets(targets, self_token)
+    let dtl: Vec<BValue> = deduplicate_targets_for_sender(targets, self_token, Some(self_handle))
         .into_iter()
         .map(|t| {
             BValue::Dict(vec![
@@ -9934,7 +10026,8 @@ mod tests {
         assert!(messenger.is_self_handle("tel:+15551234567"));
         assert!(!messenger.is_self_handle("mailto:bob@example.com"));
 
-        // Query URIs must include recipient + self_handle + self_aliases without duplicates.
+        // Madrid send query URIs must include recipients + self_handle only (never unrelated
+        // self_aliases, which would emit sP != tP and trigger self-chat alerts on iOS).
         let uris = messenger.build_send_query_uris(&[
             "mailto:bob@example.com".into(),
             "tel:+15551234567".into(),
@@ -9945,26 +10038,35 @@ mod tests {
                 "mailto:bob@example.com",
                 "tel:+15551234567",
                 "mailto:me@example.com",
+            ]
+        );
+        // Non-Madrid self-device discovery (SMS relay) queries self_handle + all self_aliases.
+        assert_eq!(
+            messenger.build_self_query_uris(),
+            vec![
+                "mailto:me@example.com",
+                "tel:+15551234567",
                 "mailto:alt@example.com",
             ]
         );
 
-        // Same physical iPhone returned twice (once under mailto: without Tetra, once under
-        // tel: with Tetra) MUST deduplicate to a single Tetra dtl entry and omit `D`!
-        let iphone_legacy = DeviceTarget {
-            participant: "mailto:me@example.com".into(),
+        // Same physical iPhone returned twice (once under a self_alias with Tetra, once under
+        // self_handle with Tetra) MUST deduplicate to a single Tetra dtl entry with tP == sP
+        // and omit `D`!
+        let iphone_alias = DeviceTarget {
+            participant: "tel:+15551234567".into(),
             push_token: iphone_tok.clone(),
             session_token: vec![0xAA; 16],
             identity: iphone_id.public_identity(),
             ngm: None,
-            tetra: None,
+            tetra: Some(iphone_bundle.clone()),
             capabilities: PeerCapabilities::default(),
             linked_uris: vec![],
         };
-        let iphone_tetra = DeviceTarget {
-            participant: "tel:+15551234567".into(),
+        let iphone_primary = DeviceTarget {
+            participant: "mailto:me@example.com".into(),
             push_token: iphone_tok.clone(),
-            session_token: vec![0xAA; 16],
+            session_token: vec![0xAB; 16],
             identity: iphone_id.public_identity(),
             ngm: None,
             tetra: Some(iphone_bundle),
@@ -9987,13 +10089,13 @@ mod tests {
             vec!["mailto:bob@example.com".into(), "mailto:me@example.com".into()],
             "mailto:me@example.com".into(),
         );
-        let all_targets = vec![iphone_legacy, iphone_tetra, bob_target];
+        let all_targets = vec![iphone_alias, iphone_primary, bob_target];
         let (_guid, env_count) = messenger
             .send_message_to_devices_counted(&msg, &all_targets)
             .unwrap();
         assert_eq!(
             env_count, 1,
-            "deduped iPhone (upgraded to Tetra) + Bob (Tetra) must share one pair-tetra envelope"
+            "deduped iPhone (self_handle Tetra) + Bob (Tetra) must share one pair-tetra envelope"
         );
         let sent = messenger.courier.take_captured_messages();
         assert_eq!(sent.len(), 1);
@@ -10011,6 +10113,11 @@ mod tests {
             let tok = d["t"].as_data().unwrap();
             if tok == iphone_tok.as_slice() {
                 saw_iphone = true;
+                assert_eq!(
+                    d.get("tP").and_then(plist::Value::as_string),
+                    Some("mailto:me@example.com"),
+                    "own sibling iPhone reflection must carry tP == sP"
+                );
                 assert!(
                     !d.contains_key("D"),
                     "own sibling iPhone reflection must NOT request delivery receipt D"
@@ -10026,7 +10133,7 @@ mod tests {
         }
         assert!(saw_iphone && saw_bob);
 
-        // Receipt envelope must also deduplicate duplicate push_tokens.
+        // Receipt envelope must also deduplicate duplicate push_tokens and prefer self_handle.
         let receipt_env = build_receipt_envelope(
             RECEIPT_READ,
             &msg.id,
@@ -10041,11 +10148,389 @@ mod tests {
             .unwrap()
             .into_dictionary()
             .unwrap();
+        let r_dtl = r_root["dtl"].as_array().unwrap();
         assert_eq!(
-            r_root["dtl"].as_array().unwrap().len(),
+            r_dtl.len(),
             2,
             "receipt dtl must deduplicate same physical device across aliases"
         );
+        let iphone_receipt = r_dtl
+            .iter()
+            .find(|item| {
+                item.as_dictionary()
+                    .and_then(|d| d.get("t"))
+                    .and_then(plist::Value::as_data)
+                    == Some(iphone_tok.as_slice())
+            })
+            .expect("iphone receipt target")
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(
+            iphone_receipt.get("tP").and_then(plist::Value::as_string),
+            Some("mailto:me@example.com"),
+            "receipt self-sync must prefer self_handle tP == sP"
+        );
+    }
+
+    #[test]
+    fn self_sync_prefers_tel_self_handle_over_alphabetically_earlier_mailto_alias() {
+        // Reproduces real Apple id-query ordering: `results` plist keys are sorted
+        // alphabetically so `mailto:` always precedes `tel:`. When `self_handle` is
+        // `tel:` and `self_aliases` contains `mailto:`, the iPhone's `dtl` entry MUST
+        // carry `tP == sP == tel:` (and seal Tetra with sender_uri == receiver_uri == tel:)
+        // so iOS files it silently as an outgoing self-sync in the peer's thread instead
+        // of triggering an incoming self-chat notification.
+        let local_id = IdsMessageIdentity::generate().unwrap();
+        let local_ngm = NgmIdentity::generate().unwrap();
+        let local_pub = local_ngm.device_public_compact();
+        let local_tok = vec![0x01; 32];
+
+        let iphone_id = IdsMessageIdentity::generate().unwrap();
+        let iphone_ngm = NgmIdentity::generate().unwrap();
+        let iphone_tok = vec![0x11; 32];
+        let iphone_pub = iphone_ngm.device_public_compact();
+        let iphone_bundle = crate::tetra::bundle_for(&iphone_ngm, &iphone_pub).unwrap();
+
+        let peer_id = IdsMessageIdentity::generate().unwrap();
+        let peer_ngm = NgmIdentity::generate().unwrap();
+        let peer_tok = vec![0x22; 32];
+        let peer_pub = peer_ngm.device_public_compact();
+        let peer_bundle = crate::tetra::bundle_for(&peer_ngm, &peer_pub).unwrap();
+
+        let self_tel = "tel:+15550100001";
+        let self_mail = "mailto:self-alias@example.com";
+        let peer_tel = "tel:+15550200002";
+
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(local_tok.clone()),
+            local_id,
+            self_tel.into(),
+        );
+        messenger.set_ngm(local_ngm);
+        messenger.set_self_aliases(vec![self_mail.into(), "mailto:alt@example.com".into()]);
+
+        // Outbound Madrid id-query must only ask for [peer, self_handle], never mailto aliases.
+        assert_eq!(
+            messenger.build_send_query_uris(&[peer_tel.into()]),
+            vec![peer_tel, self_tel]
+        );
+
+        // Even when a caller supplies targets in alphabetical plist order (mailto: before tel:),
+        // the self_handle entry MUST win for the iPhone's push_token.
+        let iphone_mailto = DeviceTarget {
+            participant: self_mail.into(),
+            push_token: iphone_tok.clone(),
+            session_token: vec![0xA0; 16],
+            identity: iphone_id.public_identity(),
+            ngm: None,
+            tetra: Some(iphone_bundle.clone()),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let iphone_tel = DeviceTarget {
+            participant: self_tel.into(),
+            push_token: iphone_tok.clone(),
+            session_token: vec![0xA1; 16],
+            identity: iphone_id.public_identity(),
+            ngm: None,
+            tetra: Some(iphone_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let peer_target = DeviceTarget {
+            participant: peer_tel.into(),
+            push_token: peer_tok.clone(),
+            session_token: vec![0xB2; 16],
+            identity: peer_id.public_identity(),
+            ngm: None,
+            tetra: Some(peer_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+
+        let msg = IMMessage::new_text(
+            "silent self sync check",
+            vec![peer_tel.into(), self_tel.into()],
+            self_tel.into(),
+        );
+        let (_guid, env_count) = messenger
+            .send_message_to_devices_counted(&msg, &[iphone_mailto, iphone_tel, peer_target])
+            .unwrap();
+        assert_eq!(env_count, 1);
+
+        let sent = messenger.courier.take_captured_messages();
+        let root = plist::from_bytes::<plist::Value>(&sent[0].1)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(root.get("sP").and_then(plist::Value::as_string), Some(self_tel));
+        let dtl = root["dtl"].as_array().unwrap();
+        assert_eq!(dtl.len(), 2);
+
+        let iphone_item = dtl
+            .iter()
+            .find(|item| {
+                item.as_dictionary()
+                    .and_then(|d| d.get("t"))
+                    .and_then(plist::Value::as_data)
+                    == Some(iphone_tok.as_slice())
+            })
+            .expect("iphone dtl entry")
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(
+            iphone_item.get("tP").and_then(plist::Value::as_string),
+            Some(self_tel),
+            "iPhone self-sync MUST use tP == sP (self_handle), never mailto alias"
+        );
+        assert_eq!(
+            iphone_item.get("sT").and_then(plist::Value::as_data),
+            Some([0xA1u8; 16].as_slice()),
+            "iPhone self-sync MUST carry the session token paired with self_handle"
+        );
+        assert!(!iphone_item.contains_key("D"));
+
+        // Verify the iPhone opens the PQ3 payload using (sender_uri=self_tel, receiver_uri=self_tel)
+        // and recovers inner bplist `p = [peer_tel, self_tel]`.
+        let sealed = iphone_item["P"].as_data().unwrap();
+        let outgoing = TetraOutgoing::decode(sealed).unwrap();
+        let expected_ids = TetraConversationIds {
+            sender_uri: self_tel.as_bytes().to_vec(),
+            sender_push_token: local_tok,
+            sender_id_pub: local_pub.to_vec(),
+            receiver_uri: self_tel.as_bytes().to_vec(),
+            receiver_push_token: iphone_tok,
+            receiver_id_pub: iphone_pub.to_vec(),
+        };
+        let mut rx = TetraSessionState::from_receiver_wire(
+            &iphone_ngm,
+            outgoing.wire(),
+            &expected_ids,
+            &local_pub,
+        )
+        .unwrap();
+        let inner = rx
+            .open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes())
+            .unwrap();
+        let inner_plist = gzip_decompress(&inner).unwrap();
+        let inner_val: plist::Value = plist::from_bytes(&inner_plist).unwrap();
+        let decoded =
+            IMMessage::from_inner_dict(inner_val.as_dictionary().unwrap(), &msg.id, self_tel)
+                .unwrap();
+        assert_eq!(decoded.text, "silent self sync check");
+        assert_eq!(decoded.participants, vec![peer_tel, self_tel]);
+    }
+
+    #[test]
+    fn self_sync_skips_mismatched_alias_only_sibling_and_strips_aliases_from_participants() {
+        let local_id = IdsMessageIdentity::generate().unwrap();
+        let local_ngm = NgmIdentity::generate().unwrap();
+        let local_tok = vec![0x01; 32];
+
+        let ipad_id = IdsMessageIdentity::generate().unwrap();
+        let ipad_ngm = NgmIdentity::generate().unwrap();
+        let ipad_tok = vec![0x33; 32];
+        let ipad_pub = ipad_ngm.device_public_compact();
+        let ipad_bundle = crate::tetra::bundle_for(&ipad_ngm, &ipad_pub).unwrap();
+
+        let peer_id = IdsMessageIdentity::generate().unwrap();
+        let peer_ngm = NgmIdentity::generate().unwrap();
+        let peer_tok = vec![0x22; 32];
+        let peer_pub = peer_ngm.device_public_compact();
+        let peer_bundle = crate::tetra::bundle_for(&peer_ngm, &peer_pub).unwrap();
+
+        let self_tel = "tel:+15550100001";
+        let self_mail = "mailto:ipad-only-alias@example.com";
+        let peer_tel = "tel:+15550200002";
+
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(local_tok),
+            local_id,
+            self_tel.into(),
+        );
+        messenger.set_ngm(local_ngm);
+        messenger.set_self_aliases(vec![self_mail.into()]);
+
+        let alias_only_ipad = DeviceTarget {
+            participant: self_mail.into(),
+            push_token: ipad_tok.clone(),
+            session_token: vec![0xC1; 16],
+            identity: ipad_id.public_identity(),
+            ngm: None,
+            tetra: Some(ipad_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let peer_target = DeviceTarget {
+            participant: peer_tel.into(),
+            push_token: peer_tok.clone(),
+            session_token: vec![0xB2; 16],
+            identity: peer_id.public_identity(),
+            ngm: None,
+            tetra: Some(peer_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+
+        // build_participants must strip self_aliases so 1:1 attachment sends never become 3-party chats.
+        assert_eq!(
+            messenger.build_participants(&[alias_only_ipad.clone(), peer_target.clone()]),
+            vec![peer_tel, self_tel]
+        );
+
+        let msg = IMMessage::new_text(
+            "no bogus alias-only reflection",
+            vec![peer_tel.into(), self_tel.into()],
+            self_tel.into(),
+        );
+        let all_targets = vec![alias_only_ipad, peer_target];
+        assert_eq!(
+            messenger
+                .classify_send_targets(&[peer_tel.into()], &all_targets)
+                .unwrap(),
+            (1, 0),
+            "alias-only sibling must not be counted as a valid c=100 self-sync target"
+        );
+        messenger
+            .send_message_to_devices_counted(&msg, &all_targets)
+            .unwrap();
+        let sent = messenger.courier.take_captured_messages();
+        let root = plist::from_bytes::<plist::Value>(&sent[0].1)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let dtl = root["dtl"].as_array().unwrap();
+        assert_eq!(dtl.len(), 1, "mismatched sP != tP alias-only sibling must be skipped");
+        assert_eq!(
+            dtl[0].as_dictionary().unwrap()["t"].as_data().unwrap(),
+            peer_tok.as_slice()
+        );
+    }
+
+    #[test]
+    fn tetra_session_promotes_fresh_when_send_conversation_dst_changes() {
+        // Simulates upgrading from a persisted messenger_state.json that held a stale
+        // `(self_tel -> self_mail)` PQ3 sender session for the iPhone: on the next send
+        // with `tP = self_tel`, Messenger MUST promote a fresh `(self_tel -> self_tel)`
+        // session rather than sealing with the stale conversation_dst.
+        let local_id = IdsMessageIdentity::generate().unwrap();
+        let local_ngm = NgmIdentity::generate().unwrap();
+        let local_pub = local_ngm.device_public_compact();
+        let local_tok = vec![0x01; 32];
+
+        let iphone_id = IdsMessageIdentity::generate().unwrap();
+        let iphone_ngm = NgmIdentity::generate().unwrap();
+        let iphone_tok = vec![0x11; 32];
+        let iphone_pub = iphone_ngm.device_public_compact();
+        let iphone_bundle = crate::tetra::bundle_for(&iphone_ngm, &iphone_pub).unwrap();
+        let prekey_hash = crate::tetra::registration_hash(
+            &iphone_bundle.ecdh_pre,
+            &iphone_bundle.kem_pre,
+            &iphone_bundle.prekey_sig,
+        )
+        .unwrap();
+
+        let self_tel = "tel:+15550100001";
+        let self_mail = "mailto:self-alias@example.com";
+        let peer_tel = "tel:+15550200002";
+
+        let stale_ids = TetraConversationIds {
+            sender_uri: self_tel.as_bytes().to_vec(),
+            sender_push_token: local_tok.clone(),
+            sender_id_pub: local_pub.to_vec(),
+            receiver_uri: self_mail.as_bytes().to_vec(),
+            receiver_push_token: iphone_tok.clone(),
+            receiver_id_pub: iphone_pub.to_vec(),
+        };
+        let stale_session =
+            TetraSessionState::from_sender(&local_ngm, &iphone_bundle, &stale_ids).unwrap();
+
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(local_tok.clone()),
+            local_id,
+            self_tel.into(),
+        );
+        messenger.set_ngm(local_ngm);
+        messenger.tetra_sessions.insert(
+            iphone_tok.clone(),
+            TetraSessionStore::new(SessionEntry {
+                prekey_hash,
+                state: stale_session,
+            }),
+        );
+
+        let iphone_tel = DeviceTarget {
+            participant: self_tel.into(),
+            push_token: iphone_tok.clone(),
+            session_token: vec![0xA1; 16],
+            identity: iphone_id.public_identity(),
+            ngm: None,
+            tetra: Some(iphone_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let msg = IMMessage::new_text(
+            "fresh dst after upgrade",
+            vec![peer_tel.into(), self_tel.into()],
+            self_tel.into(),
+        );
+        messenger
+            .send_message_to_devices_counted(&msg, &[iphone_tel])
+            .unwrap();
+
+        let sent = messenger.courier.take_captured_messages();
+        let root = plist::from_bytes::<plist::Value>(&sent[0].1)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let sealed = root["dtl"].as_array().unwrap()[0]
+            .as_dictionary()
+            .unwrap()["P"]
+            .as_data()
+            .unwrap();
+        let outgoing = TetraOutgoing::decode(sealed).unwrap();
+        assert_eq!(
+            outgoing.wire().kem_encap.as_deref().map(<[u8]>::len),
+            Some(MLKEM1024_CIPHERTEXT_LEN),
+            "mismatched send_conversation_dst must trigger a fresh ML-KEM-1024 PQ3 initiation"
+        );
+        // Must NOT open under the stale (self_tel -> self_mail) conversation DST.
+        assert!(
+            TetraSessionState::from_receiver_wire(
+                &iphone_ngm,
+                outgoing.wire(),
+                &stale_ids,
+                &local_pub,
+            )
+            .and_then(|mut stale_rx| stale_rx.open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes()))
+            .is_err(),
+            "fresh initiation must be bound to (self_tel -> self_tel), not stale (self_tel -> self_mail)"
+        );
+
+        let fresh_ids = TetraConversationIds {
+            sender_uri: self_tel.as_bytes().to_vec(),
+            sender_push_token: local_tok,
+            sender_id_pub: local_pub.to_vec(),
+            receiver_uri: self_tel.as_bytes().to_vec(),
+            receiver_push_token: iphone_tok,
+            receiver_id_pub: iphone_pub.to_vec(),
+        };
+        let mut rx = TetraSessionState::from_receiver_wire(
+            &iphone_ngm,
+            outgoing.wire(),
+            &fresh_ids,
+            &local_pub,
+        )
+        .unwrap();
+        let inner = rx
+            .open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes())
+            .unwrap();
+        let inner_plist = gzip_decompress(&inner).unwrap();
+        let inner_val: plist::Value = plist::from_bytes(&inner_plist).unwrap();
+        let decoded =
+            IMMessage::from_inner_dict(inner_val.as_dictionary().unwrap(), &msg.id, self_tel)
+                .unwrap();
+        assert_eq!(decoded.text, "fresh dst after upgrade");
     }
 
     #[test]
@@ -10101,16 +10586,28 @@ mod tests {
             )
             .is_err());
 
-        // Normal remote send with both peer + sibling iPhone -> (1, 1).
+        // Normal remote send with both peer + primary self_handle sibling iPhone -> (1, 1).
         let mixed = vec![
-            mk_target("mailto:peer@example.com", peer_tok),
-            mk_target("tel:+15551234567", iphone_tok),
+            mk_target("mailto:peer@example.com", peer_tok.clone()),
+            mk_target("mailto:me@example.com", iphone_tok.clone()),
         ];
         assert_eq!(
             messenger
                 .classify_send_targets(&["mailto:peer@example.com".into()], &mixed)
                 .unwrap(),
             (1, 1)
+        );
+        // Remote send where sibling iPhone only appears under a mismatched self_alias -> (1, 0)
+        // (avoids emitting sP != tP which iOS misclassifies as an incoming self-chat).
+        let mixed_mismatched_alias = vec![
+            mk_target("mailto:peer@example.com", peer_tok),
+            mk_target("tel:+15551234567", iphone_tok),
+        ];
+        assert_eq!(
+            messenger
+                .classify_send_targets(&["mailto:peer@example.com".into()], &mixed_mismatched_alias)
+                .unwrap(),
+            (1, 0)
         );
     }
 
@@ -10838,6 +11335,7 @@ mod tests {
         ec_only.tetra = None;
         let wrap_err = messenger.seal_for_target_on_topic_staged(
             TOPIC_SMS_RELAY,
+            "mailto:me@example.com",
             &ec_only,
             b"overflow",
             &mut staged_tetra,

@@ -741,6 +741,12 @@ impl TetraSessionState {
         &self.peer_id_pub
     }
 
+    /// Directional conversation DST bound to outbound messages sealed by this session
+    /// (`sender_uri || sender_push_token || sender_id_pub || receiver_uri || receiver_push_token || receiver_id_pub`).
+    pub fn send_conversation_dst(&self) -> &[u8] {
+        &self.send_conversation_dst
+    }
+
     pub fn open_message(&mut self, outgoing: &TetraOutgoing) -> Result<Vec<u8>> {
         self.open_message_with_aad(outgoing, &[])
     }
