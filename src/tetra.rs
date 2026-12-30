@@ -50,7 +50,15 @@ const MSG_KEY_LABEL: &[u8] = b"MessageKeyDerivation";
 const CHAIN_KEY_LABEL: &[u8] = b"ChainKeyDerivation";
 const SIGNATURE_DOMAIN: &[u8] = b"com.apple.Tetra.MessageSignature";
 const KEM_REKEY_SECONDS: u64 = 604_800;
-pub(crate) const MAX_SKIP: u64 = 50_000;
+/// Maximum number of ratchet steps a single message may jump ahead in one chain.
+pub(crate) const MAX_SKIP: u64 = 1_000;
+/// Maximum number of skipped message keys retained concurrently in one [`SymmetricChain`].
+pub const MAX_SKIPPED_KEYS_PER_CHAIN: usize = 1_000;
+/// Maximum total skipped message keys retained concurrently across one Tetra session
+/// (active chains + retained previous generation).
+pub const MAX_SKIPPED_KEYS_PER_SESSION: usize = 2_000;
+/// Maximum total skipped message keys retained globally across all live Tetra sessions.
+pub const MAX_SKIPPED_KEYS_GLOBAL: usize = 16_384;
 
 /// Fields authenticated by TetraMessageSignerFormatter, in signing order.
 /// Optional fields use a zero length prefix when absent.
@@ -988,6 +996,18 @@ impl SymmetricChain {
                 head_key.len()
             )));
         }
+        if keys.len() > MAX_SKIPPED_KEYS_PER_CHAIN {
+            return Err(IMessageError::Crypto(format!(
+                "Tetra chain skipped key count {} exceeds cap {}",
+                keys.len(),
+                MAX_SKIPPED_KEYS_PER_CHAIN
+            )));
+        }
+        if keys.values().any(|k| k.len() != 32) {
+            return Err(IMessageError::Crypto(
+                "Tetra chain skipped message key must be 32 bytes".into(),
+            ));
+        }
         Ok(Self {
             head_key,
             head_index,
@@ -999,11 +1019,42 @@ impl SymmetricChain {
         &self.message_keys
     }
 
+    /// Number of retained skipped message keys currently stored in this chain.
+    pub fn skipped_key_count(&self) -> usize {
+        self.message_keys.len()
+    }
+
+    /// Deterministically evict and zeroize the lowest-index (oldest) skipped keys
+    /// until at most `max_retained` keys remain (never evicting `keep_index` if set).
+    pub fn evict_oldest_keys(&mut self, max_retained: usize, keep_index: Option<u64>) -> usize {
+        if self.message_keys.len() <= max_retained {
+            return 0;
+        }
+        let excess = self.message_keys.len() - max_retained;
+        let mut indices: Vec<u64> = self
+            .message_keys
+            .keys()
+            .copied()
+            .filter(|&k| Some(k) != keep_index)
+            .collect();
+        indices.sort_unstable();
+        let mut evicted = 0usize;
+        for idx in indices.into_iter().take(excess) {
+            if let Some(mut key) = self.message_keys.remove(&idx) {
+                zeroize::Zeroize::zeroize(&mut key);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
     /// Drop only the consumed message key at `index`. Keys skipped below
     /// it are retained: intra-chain out-of-order delivery must still be
     /// able to open them.
     pub fn discard(&mut self, index: u64) {
-        self.message_keys.remove(&index);
+        if let Some(mut key) = self.message_keys.remove(&index) {
+            zeroize::Zeroize::zeroize(&mut key);
+        }
     }
 
     pub fn restore(&mut self, head_index: u64, keys: std::collections::HashMap<u64, Vec<u8>>) -> Result<()> {
@@ -1013,10 +1064,25 @@ impl SymmetricChain {
                 "Tetra restore cannot roll the chain backwards".into(),
             ));
         }
+        if keys.len() > MAX_SKIPPED_KEYS_PER_CHAIN {
+            return Err(IMessageError::Crypto(format!(
+                "Tetra restore skipped key count {} exceeds cap {}",
+                keys.len(),
+                MAX_SKIPPED_KEYS_PER_CHAIN
+            )));
+        }
+        if keys.values().any(|k| k.len() != 32) {
+            return Err(IMessageError::Crypto(
+                "Tetra restore skipped message key must be 32 bytes".into(),
+            ));
+        }
         if head_index > self.head_index {
             // message_key(index) advances head_index to index + 1, so stop one
             // short to land exactly on head_index.
             self.message_key(head_index - 1, false)?;
+        }
+        for key in self.message_keys.values_mut() {
+            zeroize::Zeroize::zeroize(key);
         }
         self.message_keys = keys;
         Ok(())
@@ -1027,9 +1093,9 @@ impl SymmetricChain {
             return Err(IMessageError::Crypto("invalid Tetra message index".into()));
         }
         if self.head_index <= index && index - self.head_index > MAX_SKIP {
-            return Err(IMessageError::Crypto(
-                "Tetra message index exceeds the 50000-message skip limit".into(),
-            ));
+            return Err(IMessageError::Crypto(format!(
+                "Tetra message index exceeds the {MAX_SKIP}-message skip limit"
+            )));
         }
 
         while self.head_index <= index {
@@ -1040,7 +1106,7 @@ impl SymmetricChain {
             self.head_index = next_index;
         }
 
-        if discard {
+        let res = if discard {
             self.message_keys
                 .remove(&index)
                 .ok_or(IMessageError::TetraKeyConsumed)
@@ -1049,7 +1115,10 @@ impl SymmetricChain {
                 .get(&index)
                 .cloned()
                 .ok_or(IMessageError::TetraKeyConsumed)
-        }
+        };
+        let keep = (!discard).then_some(index);
+        self.evict_oldest_keys(MAX_SKIPPED_KEYS_PER_CHAIN, keep);
+        res
     }
 }
 
@@ -1098,6 +1167,10 @@ impl<S> TetraSessionStore<S> {
 
     pub fn other_sessions(&self) -> &[SessionEntry<S>] {
         &self.others
+    }
+
+    pub fn other_sessions_mut(&mut self) -> &mut [SessionEntry<S>] {
+        &mut self.others
     }
 
     fn make_default(&mut self, index: usize) {
@@ -1786,5 +1859,36 @@ mod tests {
         let (root, chain) = split_root_chain(&full);
         assert_eq!(root, (0u8..32).collect::<Vec<u8>>());
         assert_eq!(chain, (32u8..64).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn symmetric_chain_bounds_skipped_keys_deterministically() {
+        let mut chain = SymmetricChain::new(vec![0xAB; 32]);
+        // Single jump past MAX_SKIP is rejected cleanly.
+        assert!(chain.message_key(MAX_SKIP + 1, false).is_err());
+        assert_eq!(chain.skipped_key_count(), 0);
+
+        // Multiple valid jumps MUST evict oldest skipped keys so retained count never
+        // exceeds MAX_SKIPPED_KEYS_PER_CHAIN.
+        let step = 600u64;
+        chain.message_key(step, true).unwrap();
+        assert_eq!(chain.skipped_key_count(), step as usize);
+        chain.message_key(step * 2, true).unwrap();
+        assert!(
+            chain.skipped_key_count() <= MAX_SKIPPED_KEYS_PER_CHAIN,
+            "skipped keys {} exceeded cap {}",
+            chain.skipped_key_count(),
+            MAX_SKIPPED_KEYS_PER_CHAIN
+        );
+        // Oldest keys (index 0) were deterministically evicted while recent skipped keys remain.
+        assert!(chain.message_key(0, false).is_err());
+        assert!(chain.message_key(step * 2 - 1, true).is_ok());
+
+        // `from_state` rejects oversized skipped-key maps.
+        let mut oversized = std::collections::HashMap::new();
+        for i in 0..=(MAX_SKIPPED_KEYS_PER_CHAIN as u64) {
+            oversized.insert(i, vec![0x11; 32]);
+        }
+        assert!(SymmetricChain::from_state(vec![0x22; 32], 10_000, oversized).is_err());
     }
 }

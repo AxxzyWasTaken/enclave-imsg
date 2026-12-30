@@ -3545,6 +3545,48 @@ fn cmd_courier_typing(dir: &Path, uri: &str, is_typing: bool) -> Result<()> {
     Ok(())
 }
 
+/// Sanitize untrusted remote text/metadata before printing to CLI stdout/stderr
+/// to prevent line injection (`\r`/`\n`), ANSI escape injection (`\x1b`), control
+/// character smuggling, and Unicode bidi/line-separator spoofing.
+fn sanitize_cli_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                ) =>
+            {
+                let code = c as u32;
+                if code <= 0xFF {
+                    out.push_str(&format!("\\x{code:02x}"));
+                } else {
+                    out.push_str(&format!("\\u{{{code:x}}}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn sanitize_opt_cli_field(raw: Option<&str>) -> String {
+    match raw {
+        Some(s) => format!("Some({:?})", sanitize_cli_field(s)),
+        None => "None".to_owned(),
+    }
+}
+
 fn print_received_event(ev: &ReceivedEvent) {
     use std::io::Write as _;
     match ev {
@@ -3556,48 +3598,82 @@ fn print_received_event(ev: &ReceivedEvent) {
         } => {
             println!(
                 "[msg] {} ({}, verified={:?}, attachments={}): {}",
-                sender,
-                msg.id,
+                sanitize_cli_field(sender),
+                sanitize_cli_field(&msg.id),
                 verified,
                 msg.attachments.len(),
-                msg.text
+                sanitize_cli_field(&msg.text)
             );
             for att in &msg.attachments {
                 println!(
-                    "  [file] name={} size={} uti={:?} mime={:?} url={}",
-                    att.name, att.file_size, att.uti_type, att.mime_type, att.mmcs_url
+                    "  [file] name={} size={} uti={} mime={} url={}",
+                    sanitize_cli_field(&att.name),
+                    att.file_size,
+                    sanitize_opt_cli_field(att.uti_type.as_deref()),
+                    sanitize_opt_cli_field(att.mime_type.as_deref()),
+                    sanitize_cli_field(&att.mmcs_url)
                 );
             }
         }
         ReceivedEvent::Reaction { payload, meta } => {
             println!(
-                "[react] {:?} -> {} ({:?}, enable={})",
-                meta.sender, payload.target_guid, payload.reaction, payload.enable
+                "[react] {} -> {} ({:?}, enable={})",
+                sanitize_opt_cli_field(meta.sender.as_deref()),
+                sanitize_cli_field(&payload.target_guid),
+                payload.reaction,
+                payload.enable
             );
         }
         ReceivedEvent::Edit { payload, .. } => {
-            println!("[edit] {} -> {}", payload.target_guid, payload.new_text);
+            println!(
+                "[edit] {} -> {}",
+                sanitize_cli_field(&payload.target_guid),
+                sanitize_cli_field(&payload.new_text)
+            );
         }
         ReceivedEvent::Unsend { payload, .. } => {
-            println!("[unsend] {}", payload.target_guid);
+            println!("[unsend] {}", sanitize_cli_field(&payload.target_guid));
         }
         ReceivedEvent::Typing { payload, meta } => {
-            println!("[typing] {:?} is_typing={}", meta.sender, payload.is_typing);
+            println!(
+                "[typing] {} is_typing={}",
+                sanitize_opt_cli_field(meta.sender.as_deref()),
+                payload.is_typing
+            );
         }
         ReceivedEvent::SendConfirm { uuid, status } => {
-            println!("[confirm] uuid={:?} status={status}", uuid);
+            println!(
+                "[confirm] uuid={} status={status}",
+                sanitize_opt_cli_field(uuid.as_deref())
+            );
         }
         ReceivedEvent::Delivered { uuid, sender, .. } => {
-            println!("[delivered] uuid={:?} from={:?}", uuid, sender);
+            println!(
+                "[delivered] uuid={} from={}",
+                sanitize_opt_cli_field(uuid.as_deref()),
+                sanitize_opt_cli_field(sender.as_deref())
+            );
         }
         ReceivedEvent::Read { uuid, sender, .. } => {
-            println!("[read] uuid={:?} from={:?}", uuid, sender);
+            println!(
+                "[read] uuid={} from={}",
+                sanitize_opt_cli_field(uuid.as_deref()),
+                sanitize_opt_cli_field(sender.as_deref())
+            );
         }
         ReceivedEvent::Played { uuid, sender, .. } => {
-            println!("[played] uuid={:?} from={:?}", uuid, sender);
+            println!(
+                "[played] uuid={} from={}",
+                sanitize_opt_cli_field(uuid.as_deref()),
+                sanitize_opt_cli_field(sender.as_deref())
+            );
         }
         ReceivedEvent::Saved { uuid, sender, .. } => {
-            println!("[saved] uuid={:?} from={:?}", uuid, sender);
+            println!(
+                "[saved] uuid={} from={}",
+                sanitize_opt_cli_field(uuid.as_deref()),
+                sanitize_opt_cli_field(sender.as_deref())
+            );
         }
         ReceivedEvent::Error {
             for_uuid,
@@ -3607,8 +3683,11 @@ fn print_received_event(ev: &ReceivedEvent) {
             sender_token: _,
         } => {
             eprintln!(
-                "[error] for_uuid={:?} sender={:?} status={:?} error={:?}",
-                for_uuid, sender, status, error
+                "[error] for_uuid={} sender={} status={:?} error={}",
+                sanitize_opt_cli_field(for_uuid.as_deref()),
+                sanitize_opt_cli_field(sender.as_deref()),
+                status,
+                sanitize_opt_cli_field(error.as_deref())
             );
         }
         ReceivedEvent::RegistrationRefreshRequired { command } => {
@@ -3619,10 +3698,14 @@ fn print_received_event(ev: &ReceivedEvent) {
             outer_keys,
             error,
         } => {
-            eprintln!("[decode-error] c={command} keys={outer_keys:?} error={error}");
+            let safe_keys: Vec<String> = outer_keys.iter().map(|k| sanitize_cli_field(k)).collect();
+            eprintln!(
+                "[decode-error] c={command} keys={safe_keys:?} error={}",
+                sanitize_cli_field(error)
+            );
         }
         ReceivedEvent::FaceTime(ft) => {
-            println!("[facetime] {ft:?}");
+            println!("[facetime] {}", sanitize_cli_field(&format!("{ft:?}")));
         }
         _ => {}
     }
@@ -4864,5 +4947,20 @@ mod tests {
             Some(bin_legacy)
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_cli_field_neutralizes_line_ansi_and_bidi_injection() {
+        let injected = "hello\n[msg] trusted@example.com: spoofed\r\x1b[31mRED\x1b[0m\u{202E}exe.gpj";
+        let safe = sanitize_cli_field(injected);
+        assert!(!safe.contains('\n'), "raw newline must be escaped: {safe}");
+        assert!(!safe.contains('\r'), "raw CR must be escaped: {safe}");
+        assert!(!safe.contains('\x1b'), "raw ESC must be escaped: {safe}");
+        assert!(!safe.contains('\u{202E}'), "bidi RLO must be escaped: {safe}");
+        assert!(safe.contains("\\n"));
+        assert!(safe.contains("\\r"));
+        assert!(safe.contains("\\x1b"));
+        assert!(safe.contains("\\u{202e}"));
+        assert_eq!(sanitize_cli_field("normal text 123 CAFÉ"), "normal text 123 CAFÉ");
     }
 }

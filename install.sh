@@ -47,7 +47,7 @@ if [[ -z "${IMSG_BIN}" ]]; then
     command -v cargo >/dev/null 2>&1 || die "cargo not found and no prebuilt binaries present; install Rust 1.88+ and protoc"
     command -v protoc >/dev/null 2>&1 || die "protoc not found; install protobuf-compiler / protobuf"
     info "Building imsg and aurora-baa-signer (release)..."
-    (cd "${SCRIPT_DIR}" && cargo build --release --bins)
+    (cd "${SCRIPT_DIR}" && cargo build --release --locked --bins)
     BUILD_DIR="${CARGO_TARGET_DIR:-${SCRIPT_DIR}/target}/release"
     IMSG_BIN="${BUILD_DIR}/imsg"
     SIGNER_BIN="${BUILD_DIR}/aurora-baa-signer"

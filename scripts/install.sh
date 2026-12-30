@@ -13,7 +13,7 @@ if ! command -v protoc >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "Installing imsg from https://github.com/ehmo/imsg ..."
-cargo install --git https://github.com/ehmo/imsg --locked
+echo "Installing imsg from https://github.com/AxxzyWasTaken/enclave-imsg ..."
+cargo install --git https://github.com/AxxzyWasTaken/enclave-imsg --locked
 echo "Installed: $(imsg --version)"
 echo "Next step: run 'imsg setup' to configure your account."

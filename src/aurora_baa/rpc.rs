@@ -328,15 +328,17 @@ pub fn bind_socket(
 
     // Narrow umask around bind so the socket is never world-accessible even briefly.
     // SAFETY: `umask` is safe to call on single-threaded daemon startup.
-    let old_umask = unsafe { libc::umask(0o117) };
+    let mode = if group.is_some() { 0o660 } else { 0o600 };
+    let bind_umask = if group.is_some() { 0o117 } else { 0o177 };
+    let old_umask = unsafe { libc::umask(bind_umask) };
     let bind_res = UnixListener::bind(socket_path);
     unsafe { libc::umask(old_umask) };
     let listener = bind_res.map_err(|e| {
         IMessageError::Storage(format!("bind socket {}: {e}", socket_path.display()))
     })?;
 
-    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o660)).map_err(|e| {
-        IMessageError::Storage(format!("chmod 0660 {}: {e}", socket_path.display()))
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(mode)).map_err(|e| {
+        IMessageError::Storage(format!("chmod {mode:04o} {}: {e}", socket_path.display()))
     })?;
 
     if let Some(grp_name) = group {
@@ -344,6 +346,225 @@ pub fn bind_socket(
     }
 
     Ok(listener)
+}
+
+/// Bind the Unix socket and return the matching [`PeerAccessPolicy`] for
+/// `SO_PEERCRED` enforcement on accepted connections.
+#[cfg(unix)]
+pub fn bind_socket_with_policy(
+    socket_path: &Path,
+    group: Option<&str>,
+    allowed_uid: Option<u32>,
+) -> Result<(std::os::unix::net::UnixListener, PeerAccessPolicy)> {
+    let allowed_gid = match group {
+        Some(grp_name) => {
+            let c_group = std::ffi::CString::new(grp_name)
+                .map_err(|_| IMessageError::Storage(format!("invalid group name '{grp_name}'")))?;
+            Some(lookup_gid(&c_group)?)
+        }
+        None => None,
+    };
+    let listener = bind_socket(socket_path, group)?;
+    let mut policy = PeerAccessPolicy::for_current_user(allowed_gid);
+    if let Some(uid) = allowed_uid {
+        if !policy.allowed_uids.contains(&uid) {
+            policy.allowed_uids.push(uid);
+        }
+    }
+    Ok((listener, policy))
+}
+
+/// Verified Unix peer credentials obtained from `SO_PEERCRED` (Linux) or `getpeereid`.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerCred {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Peer credential policy enforced on every accepted `aurora-baa-signer` connection.
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerAccessPolicy {
+    /// Explicitly permitted peer UIDs (root uid 0 is always permitted).
+    pub allowed_uids: Vec<u32>,
+    /// Optional permitted Unix group GID (primary or supplementary membership).
+    pub allowed_gid: Option<u32>,
+}
+
+#[cfg(unix)]
+impl PeerAccessPolicy {
+    /// Build a policy allowing root, the current process effective UID, and optionally
+    /// members of `allowed_gid`.
+    pub fn for_current_user(allowed_gid: Option<u32>) -> Self {
+        // SAFETY: `geteuid` has no preconditions and never fails.
+        let euid = unsafe { libc::geteuid() };
+        Self {
+            allowed_uids: vec![euid],
+            allowed_gid,
+        }
+    }
+}
+
+/// Read kernel-verified peer credentials from a connected Unix stream socket.
+#[cfg(unix)]
+pub fn peer_credentials(stream: &std::os::unix::net::UnixStream) -> Result<PeerCred> {
+    use std::os::unix::io::AsRawFd as _;
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `cred` and `len` are valid out-pointers for `getsockopt(SO_PEERCRED)`.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(IMessageError::Ids(format!(
+                "SO_PEERCRED failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if len as usize != std::mem::size_of::<libc::ucred>() {
+            return Err(IMessageError::Ids(
+                "SO_PEERCRED returned unexpected credential size".into(),
+            ));
+        }
+        Ok(PeerCred {
+            pid: cred.pid,
+            uid: cred.uid,
+            gid: cred.gid,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut uid: libc::uid_t = u32::MAX;
+        let mut gid: libc::gid_t = u32::MAX;
+        // SAFETY: `uid` and `gid` are valid out-pointers for `getpeereid`.
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+        if rc != 0 {
+            return Err(IMessageError::Ids(format!(
+                "getpeereid failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(PeerCred {
+            pid: -1,
+            uid,
+            gid,
+        })
+    }
+}
+
+/// Evaluate whether `cred` satisfies `policy`, delegating supplementary group checks
+/// to `uid_in_group_fn` so unit tests can exercise policy decisions deterministically.
+#[cfg(unix)]
+pub fn is_peer_authorized_with<F>(
+    cred: PeerCred,
+    policy: &PeerAccessPolicy,
+    uid_in_group_fn: F,
+) -> bool
+where
+    F: FnOnce(u32, u32) -> bool,
+{
+    if cred.uid == 0 || policy.allowed_uids.contains(&cred.uid) {
+        return true;
+    }
+    if let Some(allowed_gid) = policy.allowed_gid {
+        if cred.gid == allowed_gid {
+            return true;
+        }
+        return uid_in_group_fn(cred.uid, allowed_gid);
+    }
+    false
+}
+
+/// Check whether `cred` is authorized under `policy` (root, explicit UID allowlist,
+/// primary GID match, or supplementary membership in `policy.allowed_gid`).
+#[cfg(unix)]
+pub fn is_peer_authorized(cred: PeerCred, policy: &PeerAccessPolicy) -> bool {
+    is_peer_authorized_with(cred, policy, uid_is_member_of_gid)
+}
+
+#[cfg(unix)]
+fn uid_is_member_of_gid(uid: u32, target_gid: u32) -> bool {
+    use std::ffi::CStr;
+
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut pw_res: *mut libc::passwd = std::ptr::null_mut();
+    let mut pw_buf = vec![0u8; 4096];
+    let username = loop {
+        // SAFETY: valid buffers passed to POSIX `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                pw_buf.as_mut_ptr() as *mut libc::c_char,
+                pw_buf.len(),
+                &mut pw_res,
+            )
+        };
+        if rc == libc::ERANGE && pw_buf.len() < 65536 {
+            pw_buf.resize(pw_buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || pw_res.is_null() || pwd.pw_name.is_null() {
+            return false;
+        }
+        if pwd.pw_gid == target_gid {
+            return true;
+        }
+        // SAFETY: `pwd.pw_name` is non-null and NUL-terminated inside `pw_buf`.
+        break unsafe { CStr::from_ptr(pwd.pw_name) }.to_bytes().to_vec();
+    };
+
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut gr_res: *mut libc::group = std::ptr::null_mut();
+    let mut gr_buf = vec![0u8; 4096];
+    loop {
+        // SAFETY: valid buffers passed to POSIX `getgrgid_r`.
+        let rc = unsafe {
+            libc::getgrgid_r(
+                target_gid,
+                &mut grp,
+                gr_buf.as_mut_ptr() as *mut libc::c_char,
+                gr_buf.len(),
+                &mut gr_res,
+            )
+        };
+        if rc == libc::ERANGE && gr_buf.len() < 65536 {
+            gr_buf.resize(gr_buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || gr_res.is_null() || grp.gr_mem.is_null() {
+            return false;
+        }
+        let mut cursor = grp.gr_mem;
+        loop {
+            // SAFETY: `grp.gr_mem` is a NULL-terminated array of NUL-terminated C strings.
+            let member = unsafe { *cursor };
+            if member.is_null() {
+                return false;
+            }
+            let member_bytes = unsafe { CStr::from_ptr(member) }.to_bytes();
+            if member_bytes == username.as_slice() {
+                return true;
+            }
+            cursor = unsafe { cursor.add(1) };
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -409,11 +630,23 @@ fn lookup_gid(c_group: &std::ffi::CStr) -> Result<libc::gid_t> {
 #[cfg(unix)]
 const MAX_CONCURRENT_CLIENTS: usize = 32;
 
-/// Serve newline-delimited JSON RPC connections on `listener` forever.
+/// Serve newline-delimited JSON RPC connections on `listener` forever,
+/// enforcing `SO_PEERCRED` verification for the current user (and root).
 #[cfg(unix)]
 pub fn serve_listener(
     listener: std::os::unix::net::UnixListener,
     store: Arc<BaaStore>,
+) -> Result<()> {
+    serve_listener_with_policy(listener, store, PeerAccessPolicy::for_current_user(None))
+}
+
+/// Serve newline-delimited JSON RPC connections on `listener` forever,
+/// enforcing `SO_PEERCRED` peer UID/group verification against `policy`.
+#[cfg(unix)]
+pub fn serve_listener_with_policy(
+    listener: std::os::unix::net::UnixListener,
+    store: Arc<BaaStore>,
+    policy: PeerAccessPolicy,
 ) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -424,6 +657,7 @@ pub fn serve_listener(
         }
     }
 
+    let policy = Arc::new(policy);
     let active = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         match incoming {
@@ -436,12 +670,13 @@ pub fn serve_listener(
                     continue;
                 }
                 let st = Arc::clone(&store);
+                let pol = Arc::clone(&policy);
                 let guard = ActiveGuard(Arc::clone(&active));
                 if let Err(e) = std::thread::Builder::new()
                     .name("aurora-baa-rpc".into())
                     .spawn(move || {
                         let _guard = guard;
-                        handle_connection(stream, &st);
+                        handle_connection(stream, &st, &pol);
                     })
                 {
                     log::warn!("aurora-baa-signer failed to spawn handler thread: {e}");
@@ -456,9 +691,32 @@ pub fn serve_listener(
 }
 
 #[cfg(unix)]
-fn handle_connection(mut stream: std::os::unix::net::UnixStream, store: &BaaStore) {
+fn handle_connection(
+    mut stream: std::os::unix::net::UnixStream,
+    store: &BaaStore,
+    policy: &PeerAccessPolicy,
+) {
     let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
+
+    match peer_credentials(&stream) {
+        Ok(cred) if is_peer_authorized(cred, policy) => {}
+        Ok(cred) => {
+            log::warn!(
+                "aurora-baa-signer rejected unauthorized peer uid={} gid={} pid={}",
+                cred.uid,
+                cred.gid,
+                cred.pid
+            );
+            let _ = write_error(&mut stream, "permission denied");
+            return;
+        }
+        Err(e) => {
+            log::warn!("aurora-baa-signer failed to read SO_PEERCRED: {e}");
+            let _ = write_error(&mut stream, "permission denied");
+            return;
+        }
+    }
 
     let raw = match read_bounded_line(&mut stream, MAX_RPC_LINE_BYTES) {
         Ok(b) => b,
@@ -650,5 +908,89 @@ mod tests {
             |path| path == Path::new(LEGACY_ALT_SOCKET_PATH),
         );
         assert_eq!(p, PathBuf::from(LEGACY_ALT_SOCKET_PATH));
+    }
+
+    #[test]
+    fn peer_credentials_and_access_policy_enforced_on_unix_socket() {
+        use std::os::unix::net::UnixStream;
+
+        // 1. Live SO_PEERCRED reads our own UID/GID/PID on a connected UnixStream pair.
+        let (a, _b) = UnixStream::pair().unwrap();
+        let cred = peer_credentials(&a).unwrap();
+        let expected_uid = unsafe { libc::geteuid() };
+        let expected_gid = unsafe { libc::getegid() };
+        assert_eq!(cred.uid, expected_uid);
+        assert_eq!(cred.gid, expected_gid);
+        #[cfg(target_os = "linux")]
+        assert_eq!(cred.pid, unsafe { libc::getpid() });
+
+        // 2. Policy decision checks: root, explicit UID, primary GID, supplementary GID, reject.
+        let policy = PeerAccessPolicy {
+            allowed_uids: vec![1000],
+            allowed_gid: Some(27),
+        };
+        assert!(is_peer_authorized_with(
+            PeerCred { pid: 1, uid: 0, gid: 0 },
+            &policy,
+            |_, _| false
+        ));
+        assert!(is_peer_authorized_with(
+            PeerCred { pid: 2, uid: 1000, gid: 1000 },
+            &policy,
+            |_, _| false
+        ));
+        assert!(is_peer_authorized_with(
+            PeerCred { pid: 3, uid: 2000, gid: 27 },
+            &policy,
+            |_, _| false
+        ));
+        assert!(is_peer_authorized_with(
+            PeerCred { pid: 4, uid: 2000, gid: 2000 },
+            &policy,
+            |uid, gid| uid == 2000 && gid == 27
+        ));
+        assert!(!is_peer_authorized_with(
+            PeerCred { pid: 5, uid: 2000, gid: 2000 },
+            &policy,
+            |_, _| false
+        ));
+
+        // 3. End-to-end daemon rejects unauthorized peer via SO_PEERCRED before serving RPCs.
+        let mut suffix = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut suffix);
+        let dir = std::env::temp_dir().join(format!("aurora-baa-cred-{}", hex::encode(suffix)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("sock");
+
+        let mints = Arc::new(AtomicUsize::new(0));
+        let store = Arc::new(make_mock_store(
+            dir.join("state"),
+            Arc::clone(&mints),
+            90 * 86_400,
+        ));
+        let listener = bind_socket(&sock_path, None).unwrap();
+
+        // Restrictive policy excluding the current test UID (unless running as root uid 0).
+        if expected_uid != 0 {
+            let deny_policy = PeerAccessPolicy {
+                allowed_uids: vec![expected_uid.wrapping_add(12345)],
+                allowed_gid: None,
+            };
+            let srv_store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let _ = serve_listener_with_policy(listener, srv_store, deny_policy);
+            });
+
+            let client = AuroraBaaClient::new(sock_path.clone());
+            let err = client
+                .status()
+                .expect_err("unauthorized UID must be rejected by SO_PEERCRED");
+            assert!(
+                err.to_string().contains("permission denied"),
+                "expected permission denied, got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -321,7 +321,10 @@ pub const SMS_SINGLE_SEGMENT_LIMIT: usize = 160;
 /// Strip any leading `tel:` scheme and surrounding whitespace from an SMS/MMS phone handle.
 pub fn normalize_sms_handle(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("tel:") {
+    if trimmed
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("tel:"))
+    {
         trimmed[4..].trim().to_owned()
     } else {
         trimmed.to_owned()
@@ -1122,6 +1125,7 @@ pub fn decode_sms_relay_event(
                         .filter_map(plist::Value::as_string)
                         .map(normalize_sms_handle)
                         .filter(|s| !s.is_empty())
+                        .take(crate::messages::MAX_MESSAGE_PARTICIPANTS)
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -1701,5 +1705,37 @@ mod tests {
         sm.update_discovered_devices(vec![]);
         assert_eq!(sm.state(), &SmsRelayState::Unpaired);
         assert!(!sm.can_send());
+    }
+
+    #[test]
+    fn normalize_sms_handle_utf8_safe_and_participants_capped() {
+        // Multi-byte UTF-8 boundary split at byte index 4 (e.g. "CAFÉ") must not panic.
+        assert_eq!(normalize_sms_handle("CAFÉ"), "CAFÉ");
+        assert_eq!(normalize_sms_handle("  CAFÉ  "), "CAFÉ");
+        assert_eq!(normalize_sms_handle("😀"), "😀");
+        assert_eq!(normalize_sms_handle("a😀b"), "a😀b");
+        assert_eq!(normalize_sms_handle("tel:+14155550100"), "+14155550100");
+        assert_eq!(normalize_sms_handle("TEL: +14155550100 "), "+14155550100");
+
+        // Decoded SMS/MMS participant lists are capped to MAX_MESSAGE_PARTICIPANTS (64).
+        let mut d = plist::Dictionary::new();
+        d.insert("s".into(), plist::Value::String("CAFÉ".into()));
+        d.insert(
+            "p".into(),
+            plist::Value::Array(
+                (0..100)
+                    .map(|i| plist::Value::String(format!("tel:+1555000{i:04}")))
+                    .collect(),
+            ),
+        );
+        let meta = SmsRelayEventMeta::default();
+        let ev = decode_sms_relay_event(CMD_MMS_INCOMING as i64, &d, &meta).unwrap();
+        match ev {
+            SmsRelayEvent::IncomingMessage(msg) => {
+                assert_eq!(msg.sender, "CAFÉ");
+                assert_eq!(msg.participants.len(), crate::messages::MAX_MESSAGE_PARTICIPANTS);
+            }
+            other => panic!("expected IncomingMessage, got {other:?}"),
+        }
     }
 }

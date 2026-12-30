@@ -113,6 +113,15 @@ pub struct MmcsDownloadAuth {
     pub requestor_id: Option<String>,
 }
 
+/// Default streamed attachment download cap (100 MiB).
+pub const DEFAULT_ATTACHMENT_MAX_BYTES: usize = crate::mmcs::DEFAULT_ATTACHMENT_MAX_BYTES;
+
+/// Maximum streamed bytes allowed for an MMCS-offloaded APNs message payload (8 MiB).
+pub const MAX_OFFLOADED_PAYLOAD_BYTES: usize = crate::mmcs::MAX_OFFLOADED_PAYLOAD_BYTES;
+
+/// Maximum number of participants decoded from an inner iMessage `p` array.
+pub const MAX_MESSAGE_PARTICIPANTS: usize = 64;
+
 fn compute_v1_file_signature(ciphertext: &[u8]) -> [u8; 21] {
     let mut hasher = Sha1::new();
     hasher.update(crate::mmcs_upload::FILE_SIG_SALTS);
@@ -124,115 +133,113 @@ fn compute_v1_file_signature(ciphertext: &[u8]) -> [u8; 21] {
     out
 }
 
-fn has_recognized_media_magic(data: &[u8]) -> bool {
-    if data.len() < 4 {
-        return false;
+/// Verify mandatory MMCS V1 ciphertext signature (`0x81` salted SHA-1 or `0x01` double-SHA-256).
+/// Rejects missing, truncated, unknown-version, or mismatched signatures unconditionally.
+pub fn verify_v1_attachment_signature(signature: &[u8], ciphertext: &[u8]) -> Result<()> {
+    if signature.len() != 21 {
+        return Err(IMessageError::Crypto(format!(
+            "MMCS attachment missing or invalid 21-byte signature (got {} bytes)",
+            signature.len()
+        )));
     }
-    // PNG, JPEG, GIF, PDF, ZIP, OGG, BMP, TIFF, AMR, CAF, MP3
-    if data.starts_with(b"\x89PNG\r\n\x1a\n")
-        || data.starts_with(&[0xFF, 0xD8, 0xFF])
-        || data.starts_with(b"GIF8")
-        || data.starts_with(b"%PDF")
-        || data.starts_with(b"PK\x03\x04")
-        || data.starts_with(b"OggS")
-        || data.starts_with(b"#!AMR")
-        || data.starts_with(b"caff")
-        || data.starts_with(b"ID3")
-        || data.starts_with(b"II*\x00")
-        || data.starts_with(b"MM\x00*")
-        || (data[0] == 0xFF && (data[1] & 0xE0) == 0xE0)
-    {
-        return true;
-    }
-    // RIFF (WEBP / WAVE / AVI)
-    if data.len() >= 12
-        && data.starts_with(b"RIFF")
-        && (&data[8..12] == b"WEBP" || &data[8..12] == b"WAVE" || &data[8..12] == b"AVI ")
-    {
-        return true;
-    }
-    // ISOBMFF / QuickTime MOV / MP4 / M4A / HEIC / HEIF
-    if data.len() >= 12 {
-        let box_type = &data[4..8];
-        if matches!(box_type, b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip") {
-            return true;
+    let expected = match signature[0] {
+        0x81 => compute_v1_file_signature(ciphertext),
+        0x01 => crate::mmcs_upload::compute_v1_chunk_meta(ciphertext).0,
+        tag => {
+            return Err(IMessageError::Crypto(format!(
+                "MMCS attachment unsupported signature tag 0x{tag:02x}"
+            )));
         }
+    };
+    if !ct_eq(&expected, signature) {
+        return Err(IMessageError::Crypto(
+            "MMCS attachment ciphertext signature verification failed".into(),
+        ));
     }
-    false
+    Ok(())
 }
 
 /// Complete an MMCS attachment download and decryption using an authorization
-/// obtained from [`Messenger::request_attachment_download_auth`].
+/// obtained from [`Messenger::request_attachment_download_auth`], enforcing the
+/// default 100 MiB streamed byte cap and mandatory ciphertext signature check.
 pub fn finish_attachment_download(
     att: &AttachmentXml,
     mmcs_cfg: &MmcsConfig,
     auth: &MmcsDownloadAuth,
 ) -> Result<Vec<u8>> {
-    let ct = finish_attachment_download_raw(att, mmcs_cfg, auth)?;
-    let sig_matches = att.signature.len() == 21
-        && att.signature[0] == 0x81
-        && compute_v1_file_signature(&ct).as_slice() == att.signature.as_slice();
+    finish_attachment_download_with_limit(att, mmcs_cfg, auth, DEFAULT_ATTACHMENT_MAX_BYTES)
+}
+
+/// Complete an MMCS attachment download and decryption with an explicit streamed
+/// byte cap (`max_bytes`) and mandatory ciphertext signature verification.
+pub fn finish_attachment_download_with_limit(
+    att: &AttachmentXml,
+    mmcs_cfg: &MmcsConfig,
+    auth: &MmcsDownloadAuth,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let ct = finish_attachment_download_raw_bounded(att, mmcs_cfg, auth, max_bytes)?;
+    verify_v1_attachment_signature(&att.signature, &ct)?;
     let mut pt = crate::mmcs::decrypt_v1_attachment(&att.decryption_key, &ct);
     let is_gzip_mime = att
         .mime_type
         .as_deref()
         .is_some_and(|m| m.to_ascii_lowercase().contains("gzip"));
     if !is_gzip_mime && pt.starts_with(&[0x1f, 0x8b]) {
-        if let Ok(unpacked) = gzip_decompress(&pt) {
+        let inflate_cap = max_bytes.min(MAX_GZIP_INFLATED as usize);
+        if let Ok(unpacked) = gzip_decompress_bounded(&pt, inflate_cap) {
             if !unpacked.is_empty() {
                 pt = unpacked;
             }
         }
     }
-    let size_ok = att.file_size == 0 || pt.len() as u64 == att.file_size;
-    let magic_ok = has_recognized_media_magic(&pt);
-    if !size_ok && !sig_matches && !magic_ok {
-        let head_hex = hex::encode(&pt[..pt.len().min(8)]);
-        return Err(IMessageError::Crypto(format!(
-            "MMCS decrypted size {} != expected datasize {} (sig_ok={}, magic_hex={})",
-            pt.len(),
-            att.file_size,
-            sig_matches,
-            head_hex
-        )));
-    }
-    if !size_ok {
+    if att.file_size > 0 && pt.len() as u64 != att.file_size {
         log::info!(
-            "MMCS authentic attachment size {} differs from XML file_size {} (sig_ok={}, magic_ok={})",
+            "MMCS authentic attachment size {} differs from XML file_size {} (signature verified)",
             pt.len(),
             att.file_size,
-            sig_matches,
-            magic_ok
         );
     }
     Ok(pt)
 }
 
 /// Complete a raw MMCS download (without applying AES-256-CTR decryption) for
-/// offloaded E2E-encrypted payloads that carry no extra MMCS symmetric key.
-fn finish_attachment_download_raw(
+/// offloaded E2E-encrypted payloads that carry no extra MMCS symmetric key,
+/// enforcing `max_bytes` on actual streamed bytes read.
+fn finish_attachment_download_raw_bounded(
     att: &AttachmentXml,
     mmcs_cfg: &MmcsConfig,
     auth: &MmcsDownloadAuth,
+    max_bytes: usize,
 ) -> Result<Vec<u8>> {
+    let limit = max_bytes.min(crate::mmcs::MAX_MMCS_DOWNLOAD_BYTES);
+    if att.file_size > limit as u64 {
+        return Err(IMessageError::Protocol(format!(
+            "MMCS declared size {} exceeds limit {limit}",
+            att.file_size
+        )));
+    }
     let agent = crate::mmcs::mmcs_agent();
     let raw = if let Some(cb) = &auth.inline_cb {
         let auth_resp = prost::Message::decode(cb.as_slice()).map_err(|e| {
             IMessageError::Protocol(format!("MMCS c=151 AuthorizeGetResponse decode: {e}"))
         })?;
-        crate::mmcs::download_raw_attachment_from_response(&agent, mmcs_cfg, &auth_resp)?
+        crate::mmcs::download_raw_attachment_from_response_bounded(
+            &agent, mmcs_cfg, &auth_resp, limit,
+        )?
     } else {
         let token = auth.auth_token.as_deref().ok_or_else(|| {
             IMessageError::Network("timed out waiting for c=151 MMCS download token".into())
         })?;
         let owner = auth.requestor_id.as_deref().unwrap_or(&att.mmcs_owner);
-        crate::mmcs::download_raw_attachment(
+        crate::mmcs::download_raw_attachment_bounded(
             &agent,
             mmcs_cfg,
             &att.mmcs_url,
             owner,
             &att.signature,
             token,
+            limit,
         )?
     };
     if att.file_size > 0 && raw.len() as u64 != att.file_size {
@@ -346,13 +353,19 @@ fn extract_offload_from_dict(d: &plist::Dictionary) -> Option<OffloadedPayloadRe
             })
         })
         .unwrap_or(0);
-    let auth_token = ["mA", "mT", "aT"].iter().find_map(|k| {
-        d.get(*k)
-            .and_then(plist::Value::as_string)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    });
+    let inline_token_allowed = crate::mmcs::is_apple_owned_mmcs_url(&mmcs_url)
+        || crate::mmcs::is_loopback_http_url(&mmcs_url);
+    let auth_token = if inline_token_allowed {
+        ["mA", "mT", "aT"].iter().find_map(|k| {
+            d.get(*k)
+                .and_then(plist::Value::as_string)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    } else {
+        None
+    };
     Some(OffloadedPayloadRef {
         mmcs_url,
         mmcs_owner,
@@ -387,7 +400,10 @@ pub fn extract_offloaded_payload_ref(d: &plist::Dictionary) -> Option<OffloadedP
                         .iter()
                         .find_map(|k| d.get(*k).and_then(parse_mmcs_key_value));
                 }
-                if found.auth_token.is_none() {
+                if found.auth_token.is_none()
+                    && (crate::mmcs::is_apple_owned_mmcs_url(&found.mmcs_url)
+                        || crate::mmcs::is_loopback_http_url(&found.mmcs_url))
+                {
                     found.auth_token = ["mA", "mT", "aT"].iter().find_map(|k| {
                         d.get(*k)
                             .and_then(plist::Value::as_string)
@@ -469,18 +485,23 @@ pub fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
 
 /// Decompress gzip bytes with a strict 16 MiB inflated size cap.
 pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>> {
+    gzip_decompress_bounded(data, MAX_GZIP_INFLATED as usize)
+}
+
+fn gzip_decompress_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
     if !data.starts_with(&[0x1f, 0x8b]) {
         return Err(IMessageError::Protocol("payload is not gzip".into()));
     }
+    let limit = (max_bytes as u64).min(MAX_GZIP_INFLATED);
     let mut out = Vec::new();
     GzDecoder::new(data)
-        .take(MAX_GZIP_INFLATED + 1)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e| IMessageError::Protocol(format!("gzip decompress: {e}")))?;
-    if out.len() as u64 > MAX_GZIP_INFLATED {
-        return Err(IMessageError::Protocol(
-            "gzip payload exceeded 16 MiB inflated safety cap".into(),
-        ));
+    if out.len() as u64 > limit {
+        return Err(IMessageError::Protocol(format!(
+            "gzip payload exceeded {limit}-byte inflated safety cap"
+        )));
     }
     Ok(out)
 }
@@ -2306,6 +2327,7 @@ impl IMMessage {
             .map(|a| {
                 a.iter()
                     .filter_map(plist::Value::as_string)
+                    .take(MAX_MESSAGE_PARTICIPANTS)
                     .map(str::to_owned)
                     .collect()
             })
@@ -4247,13 +4269,24 @@ impl Messenger {
         att: &AttachmentXml,
         mmcs_cfg: &MmcsConfig,
     ) -> Result<Vec<u8>> {
+        self.download_attachment_with_limit(att, mmcs_cfg, DEFAULT_ATTACHMENT_MAX_BYTES)
+    }
+
+    /// Download and decrypt an attachment with an explicit streamed byte cap.
+    pub fn download_attachment_with_limit(
+        &mut self,
+        att: &AttachmentXml,
+        mmcs_cfg: &MmcsConfig,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
         let auth = self.request_attachment_download_auth(att, mmcs_cfg)?;
-        finish_attachment_download(att, mmcs_cfg, &auth)
+        finish_attachment_download_with_limit(att, mmcs_cfg, &auth, max_bytes)
     }
 
     /// Fetch an oversized APNs `c=100`/`118`/`190` payload that Apple offloaded to
     /// MMCS (omitting inline `"P"`). Requests `c=151` download authorization when no
-    /// inline auth token is present, downloads the MMCS object via `mmcs_agent()`,
+    /// inline auth token is present (or when the URL is not Apple-owned), downloads
+    /// the MMCS object via `mmcs_agent()` capped at [`MAX_OFFLOADED_PAYLOAD_BYTES`],
     /// and decrypts with AES-256-CTR when `offloaded.decryption_key` is provided.
     ///
     /// Courier socket failures (`Io`, `Apns`, courier EOF) propagate as transport
@@ -4266,6 +4299,12 @@ impl Messenger {
         mmcs_cfg: &MmcsConfig,
     ) -> Result<Vec<u8>> {
         crate::mmcs::validate_apple_mmcs_url(&offloaded.mmcs_url, mmcs_cfg.allow_insecure_http)?;
+        if offloaded.file_size > MAX_OFFLOADED_PAYLOAD_BYTES as u64 {
+            return Err(IMessageError::Protocol(format!(
+                "offloaded payload declared size {} exceeds limit {}",
+                offloaded.file_size, MAX_OFFLOADED_PAYLOAD_BYTES
+            )));
+        }
         let att = AttachmentXml {
             name: "offloaded-payload".to_owned(),
             mmcs_url: offloaded.mmcs_url.clone(),
@@ -4275,14 +4314,25 @@ impl Messenger {
             file_size: offloaded.file_size,
             ..Default::default()
         };
-        let auth = if let Some(tok) = &offloaded.auth_token {
-            MmcsDownloadAuth {
-                auth_token: Some(tok.clone()),
-                inline_cb: None,
-                requestor_id: None,
+        let inline_token_trusted = crate::mmcs::is_apple_owned_mmcs_url(&offloaded.mmcs_url)
+            || (mmcs_cfg.allow_insecure_http
+                && crate::mmcs::is_loopback_http_url(&offloaded.mmcs_url));
+        let auth = if inline_token_trusted {
+            if let Some(tok) = &offloaded.auth_token {
+                Some(MmcsDownloadAuth {
+                    auth_token: Some(tok.clone()),
+                    inline_cb: None,
+                    requestor_id: None,
+                })
+            } else {
+                None
             }
         } else {
-            match self.request_attachment_download_auth(&att, mmcs_cfg) {
+            None
+        };
+        let auth = match auth {
+            Some(a) => a,
+            None => match self.request_attachment_download_auth(&att, mmcs_cfg) {
                 Ok(auth) => auth,
                 Err(e @ (IMessageError::Io(_) | IMessageError::Apns(_))) => return Err(e),
                 Err(IMessageError::Network(msg)) if msg.contains("courier") => {
@@ -4293,12 +4343,26 @@ impl Messenger {
                         "offloaded payload MMCS auth failed: {e}"
                     )));
                 }
-            }
+            },
         };
         let fetched = if offloaded.decryption_key.is_some() {
-            finish_attachment_download(&att, mmcs_cfg, &auth)
+            finish_attachment_download_with_limit(
+                &att,
+                mmcs_cfg,
+                &auth,
+                MAX_OFFLOADED_PAYLOAD_BYTES,
+            )
         } else {
-            finish_attachment_download_raw(&att, mmcs_cfg, &auth)
+            finish_attachment_download_raw_bounded(
+                &att,
+                mmcs_cfg,
+                &auth,
+                MAX_OFFLOADED_PAYLOAD_BYTES,
+            )
+            .and_then(|raw| {
+                verify_v1_attachment_signature(&att.signature, &raw)?;
+                Ok(raw)
+            })
         };
         fetched.map_err(|e| {
             IMessageError::Protocol(format!("offloaded payload MMCS download failed: {e}"))
@@ -5964,6 +6028,8 @@ impl Messenger {
         }
 
         // Control/status frames (c=145/146/147/149) may arrive unencrypted on the outer dict.
+        // Enforce the same own-account sender and cached-device check as encrypted SMS relay
+        // frames so third-party Apple IDs cannot spoof pairing, delivery, or read-receipt state.
         if matches!(
             cmd as u64,
             crate::sms_reg::CMD_SMS_ENABLE_CONFIRM
@@ -5971,6 +6037,26 @@ impl Messenger {
                 | crate::sms_reg::CMD_SMS_READ_RECEIPT
                 | crate::sms_reg::CMD_SMS_SEND_ERROR
         ) {
+            let sender_is_self = sender.as_deref().is_some_and(|s| self.is_self_handle(s));
+            if !sender_is_self {
+                return Err(IMessageError::Crypto(format!(
+                    "rejected unencrypted SMS relay c={cmd} control frame from non-self sender {:?}",
+                    sender.as_deref().unwrap_or("<missing>")
+                )));
+            }
+            if let Some(tok) = sender_token.as_deref() {
+                if let Some(cached) = self
+                    .peer_cache
+                    .get(&(TOPIC_SMS_RELAY.to_owned(), tok.to_vec()))
+                {
+                    if !self.is_self_device_target(cached) {
+                        return Err(IMessageError::Crypto(format!(
+                            "rejected unencrypted SMS relay c={cmd} control frame from non-self device {}",
+                            cached.participant
+                        )));
+                    }
+                }
+            }
             let meta = crate::sms_reg::SmsRelayEventMeta {
                 sender,
                 target_uri,
@@ -6362,6 +6448,69 @@ impl Messenger {
         Err(primary_err)
     }
 
+    fn device_matches_sender_uri(dev: &DeviceTarget, sender_uri: &str) -> bool {
+        let s = sender_uri.trim();
+        if s.is_empty() {
+            return false;
+        }
+        dev.participant.trim().eq_ignore_ascii_case(s)
+            || dev
+                .linked_uris
+                .iter()
+                .any(|u| u.trim().eq_ignore_ascii_case(s))
+    }
+
+    /// Enforce the global skipped-message-key budget across all live PQ3/Tetra
+    /// sessions on this [`Messenger`]. Deterministically trims oldest skipped keys
+    /// when total retained keys exceed [`crate::tetra::MAX_SKIPPED_KEYS_GLOBAL`].
+    fn enforce_global_tetra_skipped_key_cap(&mut self) {
+        let store_count = |store: &TetraSessionStore<TetraSessionState>| -> usize {
+            store.default_session().state.skipped_key_count()
+                + store
+                    .other_sessions()
+                    .iter()
+                    .map(|e| e.state.skipped_key_count())
+                    .sum::<usize>()
+        };
+        let mut total: usize = self.tetra_sessions.values().map(store_count).sum();
+        if total <= crate::tetra::MAX_SKIPPED_KEYS_GLOBAL {
+            return;
+        }
+        // Deterministic ordering by peer push token; evict from retired/other sessions first.
+        let mut keys: Vec<Vec<u8>> = self.tetra_sessions.keys().cloned().collect();
+        keys.sort();
+        for tok in &keys {
+            if total <= crate::tetra::MAX_SKIPPED_KEYS_GLOBAL {
+                return;
+            }
+            if let Some(store) = self.tetra_sessions.get_mut(tok) {
+                for entry in store.other_sessions_mut() {
+                    if total <= crate::tetra::MAX_SKIPPED_KEYS_GLOBAL {
+                        break;
+                    }
+                    let excess = total.saturating_sub(crate::tetra::MAX_SKIPPED_KEYS_GLOBAL);
+                    let cur = entry.state.skipped_key_count();
+                    let evicted = entry.state.enforce_skipped_key_cap(cur.saturating_sub(excess));
+                    total = total.saturating_sub(evicted);
+                }
+            }
+        }
+        for tok in &keys {
+            if total <= crate::tetra::MAX_SKIPPED_KEYS_GLOBAL {
+                return;
+            }
+            if let Some(store) = self.tetra_sessions.get_mut(tok) {
+                let excess = total.saturating_sub(crate::tetra::MAX_SKIPPED_KEYS_GLOBAL);
+                let cur = store.default_session().state.skipped_key_count();
+                let evicted = store
+                    .default_session_mut()
+                    .state
+                    .enforce_skipped_key_cap(cur.saturating_sub(excess));
+                total = total.saturating_sub(evicted);
+            }
+        }
+    }
+
     fn resolve_peer_with_source(
         &mut self,
         topic: &str,
@@ -6369,31 +6518,49 @@ impl Messenger {
         sender_token: Option<&[u8]>,
         signer: Option<&IdSigningKey<'_>>,
     ) -> (Option<DeviceTarget>, bool) {
+        // Key-to-handle binding: never verify a frame from handle X using a cached
+        // signing key belonging to handle Y (or when the claimed sender URI is absent).
+        let Some(claimed_uri) = sender_uri.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (None, false);
+        };
         let mut stale_cached = None;
         if let Some(tok) = sender_token {
             let key = (topic.to_owned(), tok.to_vec());
             if let Some(cached) = self.peer_cache.get(&key) {
-                let expired = self
-                    .peer_cache_ts
-                    .get(&key)
-                    .is_some_and(|ts| ts.elapsed() >= self.peer_cache_ttl);
-                if !expired || signer.is_none() {
-                    return (Some(cached.clone()), true);
+                if Self::device_matches_sender_uri(cached, claimed_uri) {
+                    let expired = self
+                        .peer_cache_ts
+                        .get(&key)
+                        .is_some_and(|ts| ts.elapsed() >= self.peer_cache_ttl);
+                    if !expired || signer.is_none() {
+                        return (Some(cached.clone()), true);
+                    }
+                    stale_cached = Some(cached.clone());
+                } else {
+                    log::warn!(
+                        "Rejected peer_cache key-to-handle mismatch: claimed sender {:?} does not match cached device participant {:?}",
+                        claimed_uri,
+                        cached.participant
+                    );
                 }
-                stale_cached = Some(cached.clone());
             }
         }
-        if let (Some(uri), Some(sig)) = (sender_uri, signer) {
+        if let Some(sig) = signer {
             let main_service = main_service_for_topic(topic);
             if let Ok(targets) =
-                self.query_devices_for_service(topic, main_service, &[uri.to_owned()], sig)
+                self.query_devices_for_service(topic, main_service, &[claimed_uri.to_owned()], sig)
             {
-                if let Some(tok) = sender_token {
-                    if let Some(found) = targets.into_iter().find(|t| t.push_token == tok) {
-                        return (Some(found), false);
-                    }
+                let found = if let Some(tok) = sender_token {
+                    targets
+                        .into_iter()
+                        .find(|t| t.push_token == tok && Self::device_matches_sender_uri(t, claimed_uri))
                 } else {
-                    return (targets.into_iter().next(), false);
+                    targets
+                        .into_iter()
+                        .find(|t| Self::device_matches_sender_uri(t, claimed_uri))
+                };
+                if found.is_some() {
+                    return (found, false);
                 }
             }
         }
@@ -6410,7 +6577,10 @@ impl Messenger {
         sender_token: Option<&[u8]>,
         signer: Option<&IdSigningKey<'_>>,
     ) -> Option<DeviceTarget> {
-        let (Some(uri), Some(sig)) = (sender_uri, signer) else {
+        let (Some(uri), Some(sig)) = (
+            sender_uri.map(str::trim).filter(|s| !s.is_empty()),
+            signer,
+        ) else {
             return None;
         };
         let cooldown_key = (
@@ -6439,9 +6609,13 @@ impl Messenger {
             .query_devices_for_service(topic, main_service, &[uri.to_owned()], sig)
             .ok()?;
         if let Some(tok) = sender_token {
-            targets.into_iter().find(|t| t.push_token == tok)
+            targets
+                .into_iter()
+                .find(|t| t.push_token == tok && Self::device_matches_sender_uri(t, uri))
         } else {
-            targets.into_iter().next()
+            targets
+                .into_iter()
+                .find(|t| Self::device_matches_sender_uri(t, uri))
         }
     }
 
@@ -6478,6 +6652,14 @@ impl Messenger {
     ) -> Result<(Vec<u8>, Option<bool>)> {
         let (peer, peer_from_cache) =
             self.resolve_peer_with_source(topic, sender_uri, sender_token, signer);
+        if let Some(ref dev) = peer {
+            let bound = sender_uri.is_some_and(|u| Self::device_matches_sender_uri(dev, u));
+            if !bound {
+                return Err(IMessageError::Crypto(
+                    "resolved peer signing key is not bound to claimed sender handle".into(),
+                ));
+            }
+        }
         match enc_mode {
             "pair-tetra" | "tetra" => {
                 if topic != TOPIC_MADRID {
@@ -6538,7 +6720,10 @@ impl Messenger {
                             },
                         }
                     }) {
-                        Ok(pt) => return Ok((pt, Some(true))),
+                        Ok(pt) => {
+                            self.enforce_global_tetra_skipped_key_cap();
+                            return Ok((pt, Some(true)));
+                        }
                         Err(IMessageError::TetraKeyConsumed) => {
                             return Err(IMessageError::Tetra(
                                 "duplicate Tetra message (key already consumed)".into(),
@@ -6593,7 +6778,10 @@ impl Messenger {
 
                     if let Some(res) = try_open_with_key(&mut self.tetra_sessions, &peer_id_pub) {
                         match res {
-                            Ok(pt) => return Ok((pt, Some(true))),
+                            Ok(pt) => {
+                                self.enforce_global_tetra_skipped_key_cap();
+                                return Ok((pt, Some(true)));
+                            }
                             Err(IMessageError::TetraKeyConsumed) => {
                                 return Err(IMessageError::Tetra(
                                     "duplicate Tetra message (key already consumed)".into(),
@@ -6626,7 +6814,10 @@ impl Messenger {
                                         try_open_with_key(&mut self.tetra_sessions, &peer_id_pub)
                                     {
                                         match res {
-                                            Ok(pt) => return Ok((pt, Some(true))),
+                                            Ok(pt) => {
+                                                self.enforce_global_tetra_skipped_key_cap();
+                                                return Ok((pt, Some(true)));
+                                            }
                                             Err(IMessageError::TetraKeyConsumed) => {
                                                 return Err(IMessageError::Tetra(
                                                     "duplicate Tetra message (key already consumed)"
@@ -6753,6 +6944,7 @@ impl Messenger {
                         );
                     }
                 }
+                self.enforce_global_tetra_skipped_key_cap();
                 Ok((pt, Some(true)))
             }
             "pair-ec" => {
@@ -7890,6 +8082,8 @@ mod tests {
         });
 
         let madrid_hash = topic_sha1(TOPIC_MADRID);
+        let ctr_sig = compute_v1_file_signature(&encrypted_blob);
+        let raw_sig = compute_v1_file_signature(&sealed_raw);
         let env_ctr = write_bplist(&BValue::Dict(vec![
             ("E".into(), BValue::str("pair")),
             ("U".into(), BValue::data(&[0x51; 16])),
@@ -7898,7 +8092,7 @@ mod tests {
             ("mK".into(), BValue::data(&mmcs_key)),
             ("mO".into(), BValue::str("OWNER-OK")),
             ("mR".into(), BValue::str(&format!("http://127.0.0.1:{port}/ok"))),
-            ("mS".into(), BValue::data(&[0x81, 0xAA, 0xBB])),
+            ("mS".into(), BValue::data(&ctr_sig)),
             ("sP".into(), BValue::str("mailto:alice@example.com")),
             ("t".into(), BValue::data(&alice_tok)),
         ]));
@@ -7909,7 +8103,7 @@ mod tests {
             ("mA".into(), BValue::str("TEST-TOKEN")),
             ("mO".into(), BValue::str("OWNER-RAW")),
             ("mR".into(), BValue::str(&format!("http://127.0.0.1:{port}/raw"))),
-            ("mS".into(), BValue::data(&[0x81, 0xCC, 0xDD])),
+            ("mS".into(), BValue::data(&raw_sig)),
             ("sP".into(), BValue::str("mailto:alice@example.com")),
             ("t".into(), BValue::data(&alice_tok)),
         ]));
@@ -10947,6 +11141,7 @@ mod tests {
                 ("c".into(), BValue::UInt(CMD_SMS_SEND_OK)),
                 ("g".into(), BValue::str(&sms_guid)),
                 ("s".into(), BValue::Int(0)),
+                ("sP".into(), BValue::str("mailto:me@example.com")),
             ])),
             token: vec![],
         };
@@ -11571,5 +11766,372 @@ mod tests {
         assert_eq!(pt2, b"msg-two-rotated");
         assert_eq!(ver2, Some(true));
         assert!(bob_messenger.tetra_sessions.contains_key(&alice_tok));
+    }
+
+    #[test]
+    fn stage2_audit_unencrypted_sms_control_frames_require_own_sender() {
+        use crate::sms_reg::{
+            CMD_SMS_ENABLE_CONFIRM, CMD_SMS_READ_RECEIPT, CMD_SMS_SEND_ERROR, CMD_SMS_SEND_OK,
+        };
+
+        let local_id = IdsMessageIdentity::generate().unwrap();
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(vec![0x01; 32]),
+            local_id,
+            "mailto:me@example.com".into(),
+        );
+        messenger.add_self_alias("tel:+14155550101");
+
+        for cmd in [
+            CMD_SMS_ENABLE_CONFIRM,
+            CMD_SMS_SEND_OK,
+            CMD_SMS_READ_RECEIPT,
+            CMD_SMS_SEND_ERROR,
+        ] {
+            // Non-self sender must be rejected (including c=147 with UTF-8 sender name "CAFÉ").
+            let bad_sender = write_bplist(&BValue::Dict(vec![
+                ("c".into(), BValue::UInt(cmd)),
+                ("g".into(), BValue::str("GUID-1")),
+                ("s".into(), BValue::str("CAFÉ")),
+                ("sP".into(), BValue::str("mailto:stranger@example.com")),
+            ]));
+            assert!(
+                messenger.handle_sms_relay_payload(&bad_sender, None).is_err(),
+                "unencrypted SMS c={cmd} from stranger must be rejected"
+            );
+
+            // Missing sP must be rejected.
+            let missing_sender = write_bplist(&BValue::Dict(vec![
+                ("c".into(), BValue::UInt(cmd)),
+                ("g".into(), BValue::str("GUID-2")),
+            ]));
+            assert!(
+                messenger
+                    .handle_sms_relay_payload(&missing_sender, None)
+                    .is_err(),
+                "unencrypted SMS c={cmd} without sP must be rejected"
+            );
+
+            // Own-account alias sP is accepted (and UTF-8 sender "CAFÉ" in c=147 does not panic).
+            let own_sender = write_bplist(&BValue::Dict(vec![
+                ("c".into(), BValue::UInt(cmd)),
+                ("g".into(), BValue::str("GUID-3")),
+                ("s".into(), BValue::str("CAFÉ")),
+                ("sP".into(), BValue::str("tel:+14155550101")),
+            ]));
+            assert!(
+                messenger.handle_sms_relay_payload(&own_sender, None).is_ok(),
+                "unencrypted SMS c={cmd} from own alias must succeed"
+            );
+        }
+    }
+
+    #[test]
+    fn stage2_audit_participant_decode_capped_at_64() {
+        let mut d = plist::Dictionary::new();
+        d.insert("t".into(), plist::Value::String("hi".into()));
+        d.insert(
+            "p".into(),
+            plist::Value::Array(
+                (0..150)
+                    .map(|i| plist::Value::String(format!("mailto:user{i}@example.com")))
+                    .collect(),
+            ),
+        );
+        let msg = IMMessage::from_inner_dict(&d, "ID-CAP", "mailto:sender@example.com").unwrap();
+        assert_eq!(msg.participants.len(), MAX_MESSAGE_PARTICIPANTS);
+        assert_eq!(msg.participants[0], "mailto:user0@example.com");
+        assert_eq!(msg.participants[63], "mailto:user63@example.com");
+    }
+
+    #[test]
+    fn stage2_audit_key_to_handle_binding_rejects_mismatched_sender_handle() {
+        let alice_id = IdsMessageIdentity::generate().unwrap();
+        let bob_id = IdsMessageIdentity::generate().unwrap();
+        let alice_ngm = NgmIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let alice_tok = vec![0xA1; 32];
+        let bob_tok = vec![0xB2; 32];
+
+        let mut bob_messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(bob_tok),
+            bob_id,
+            "mailto:bob@example.com".into(),
+        );
+        bob_messenger.set_ngm(bob_ngm.clone());
+
+        let alice_dev = DeviceTarget {
+            participant: "mailto:alice@example.com".into(),
+            push_token: alice_tok.clone(),
+            session_token: vec![0x22; 16],
+            identity: alice_id.public_identity(),
+            ngm: Some(NgmDevicePublic {
+                device_public: alice_ngm.device_public_compact(),
+                prekey_public: alice_ngm.prekey_public_compact(),
+                prekey_timestamp_bits: alice_ngm.prekey_timestamp().to_bits(),
+                prekey_signature: [0u8; 64],
+                tetra_version: Some(15),
+            }),
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec!["tel:+14155550199".into()],
+        };
+        bob_messenger
+            .peer_cache
+            .insert((TOPIC_MADRID.to_owned(), alice_tok.clone()), alice_dev);
+        bob_messenger
+            .peer_cache_ts
+            .insert((TOPIC_MADRID.to_owned(), alice_tok.clone()), Instant::now());
+
+        let sealed = seal_ec(
+            &alice_ngm,
+            &bob_ngm.device_public_compact(),
+            &bob_ngm.prekey_public_compact(),
+            b"spoofed-sender-test",
+            1,
+        )
+        .unwrap();
+
+        // Spoofed handle (victim@example.com) using Alice's cached push token & signing key MUST fail.
+        assert!(
+            bob_messenger
+                .open_incoming_payload(
+                    "pair-ec",
+                    &sealed,
+                    Some("mailto:victim@example.com"),
+                    Some("mailto:bob@example.com"),
+                    Some(&alice_tok),
+                    None,
+                )
+                .is_err(),
+            "frame claiming victim handle must not verify with Alice's cached signing key"
+        );
+
+        // Missing sender handle MUST also fail.
+        assert!(
+            bob_messenger
+                .open_incoming_payload(
+                    "pair-ec",
+                    &sealed,
+                    None,
+                    Some("mailto:bob@example.com"),
+                    Some(&alice_tok),
+                    None,
+                )
+                .is_err()
+        );
+
+        // Legitimate linked alias on Alice's device succeeds.
+        let (pt, ver) = bob_messenger
+            .open_incoming_payload(
+                "pair-ec",
+                &sealed,
+                Some("tel:+14155550199"),
+                Some("mailto:bob@example.com"),
+                Some(&alice_tok),
+                None,
+            )
+            .unwrap();
+        assert_eq!(pt, b"spoofed-sender-test");
+        assert_eq!(ver, Some(true));
+    }
+
+    #[test]
+    fn stage2_audit_mandatory_attachment_signature_rejects_tampered_png_and_enforces_size_cap() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let key = [0x6Bu8; 32];
+        // Valid PNG magic header + body
+        let png_pt = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRgenuine-image-payload".to_vec();
+        let valid_ct = crate::mmcs::aes256_ctr_crypt(&key, &[0u8; 16], &png_pt);
+        let valid_sig = compute_v1_file_signature(&valid_ct).to_vec();
+
+        // Tamper a byte AFTER the PNG header so decrypted bytes still have valid PNG magic AND exact file_size!
+        let mut tampered_ct = valid_ct.clone();
+        let last = tampered_ct.len() - 1;
+        tampered_ct[last] ^= 0xFF;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ct_ok = valid_ct.clone();
+        let ct_bad = tampered_ct.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, body): (&str, &[u8]) = if first.starts_with("GET /good ") {
+                    ("200 OK", &ct_ok)
+                } else if first.starts_with("GET /tampered ") {
+                    ("200 OK", &ct_bad)
+                } else {
+                    ("404 Not Found", b"nope")
+                };
+                let hdr = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let cfg = MmcsConfig {
+            allow_insecure_http: true,
+            ..Default::default()
+        };
+        let auth = MmcsDownloadAuth {
+            auth_token: Some("TOK".into()),
+            inline_cb: None,
+            requestor_id: Some("OWNER".into()),
+        };
+
+        // 1. Tampered ciphertext with matching size & valid PNG magic MUST be rejected.
+        let att_tampered = AttachmentXml {
+            name: "photo.png".into(),
+            mmcs_url: format!("http://{addr}/tampered"),
+            mmcs_owner: "OWNER".into(),
+            signature: valid_sig.clone(),
+            decryption_key: key,
+            file_size: png_pt.len() as u64,
+            ..Default::default()
+        };
+        let err = finish_attachment_download(&att_tampered, &cfg, &auth)
+            .expect_err("tampered ciphertext must fail mandatory signature verification");
+        assert!(
+            err.to_string().contains("signature verification failed"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Valid ciphertext with valid signature succeeds.
+        let att_good = AttachmentXml {
+            mmcs_url: format!("http://{addr}/good"),
+            ..att_tampered.clone()
+        };
+        let decrypted = finish_attachment_download(&att_good, &cfg, &auth).unwrap();
+        assert_eq!(decrypted, png_pt);
+
+        // 3. Explicit streamed byte cap smaller than actual payload rejects cleanly.
+        let mut att_capped = att_good.clone();
+        att_capped.file_size = 0; // omit declared size so streamed read cap is exercised
+        let cap_err = finish_attachment_download_with_limit(&att_capped, &cfg, &auth, 10)
+            .expect_err("payload exceeding streamed limit must be rejected");
+        assert!(cap_err.to_string().contains("exceeds") || cap_err.to_string().contains("exceeded"));
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn stage2_audit_offloaded_payload_ignores_inline_tokens_for_non_apple_urls_and_rejects_s3() {
+        let mut d = plist::Dictionary::new();
+        d.insert(
+            "mR".into(),
+            plist::Value::String("https://attacker-bucket.s3.us-east-1.amazonaws.com/p".into()),
+        );
+        d.insert("mS".into(), plist::Value::Data(vec![0x81; 21]));
+        d.insert("mO".into(), plist::Value::String("OWNER".into()));
+        d.insert("mA".into(), plist::Value::String("UNTRUSTED-INLINE-TOK".into()));
+        let extracted = extract_offloaded_payload_ref(&d).unwrap();
+        assert_eq!(
+            extracted.auth_token, None,
+            "inline auth token must be stripped for non-Apple URLs"
+        );
+
+        let local_id = IdsMessageIdentity::generate().unwrap();
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(vec![0x01; 32]),
+            local_id,
+            "mailto:me@example.com".into(),
+        );
+        let cfg = MmcsConfig::default();
+        assert!(
+            messenger.fetch_offloaded_payload(&extracted, &cfg).is_err(),
+            "S3 offloaded payload URL must be rejected before any network I/O"
+        );
+
+        // Offloaded payload exceeding MAX_OFFLOADED_PAYLOAD_BYTES is rejected early.
+        let oversized = OffloadedPayloadRef {
+            mmcs_url: "https://p42-content.icloud.com/obj".into(),
+            mmcs_owner: "OWNER".into(),
+            signature: vec![0x81; 21],
+            decryption_key: Some([0x11; 32]),
+            file_size: (MAX_OFFLOADED_PAYLOAD_BYTES as u64) + 1,
+            auth_token: Some("TOK".into()),
+        };
+        assert!(messenger.fetch_offloaded_payload(&oversized, &cfg).is_err());
+    }
+
+    #[test]
+    fn stage2_audit_global_tetra_skipped_key_cap_trims_across_sessions() {
+        let bob_id = IdsMessageIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let bob_pub = bob_ngm.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob_ngm, &bob_pub).unwrap();
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(vec![0x99; 32]),
+            bob_id,
+            "mailto:bob@example.com".into(),
+        );
+        messenger.set_ngm(bob_ngm.clone());
+
+        // Populate 20 peer sessions each holding 950 skipped keys (19,000 > MAX_SKIPPED_KEYS_GLOBAL=16,384).
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let key_b64 = b64.encode([0x55u8; 32]);
+        let mut sk_map = serde_json::Map::new();
+        for idx in 1u64..=950 {
+            sk_map.insert(idx.to_string(), serde_json::Value::String(key_b64.clone()));
+        }
+        let sk_val = serde_json::Value::Object(sk_map);
+
+        for peer_i in 0u8..20 {
+            let alice_ngm = NgmIdentity::generate().unwrap();
+            let alice_pub = alice_ngm.device_public_compact();
+            let peer_tok = vec![peer_i; 32];
+            let ids = TetraConversationIds {
+                sender_uri: format!("mailto:peer{peer_i}@example.com").into_bytes(),
+                sender_push_token: peer_tok.clone(),
+                sender_id_pub: alice_pub.to_vec(),
+                receiver_uri: b"mailto:bob@example.com".to_vec(),
+                receiver_push_token: vec![0x99; 32],
+                receiver_id_pub: bob_pub.to_vec(),
+            };
+            let mut alice_state =
+                TetraSessionState::from_sender(&alice_ngm, &bob_bundle, &ids).unwrap();
+            let m1 = alice_state.seal_message(&alice_ngm, b"seed").unwrap();
+            let mut bob_state =
+                TetraSessionState::from_receiver_wire(&bob_ngm, m1.wire(), &ids, &alice_pub)
+                    .unwrap();
+            bob_state.open_message(&m1).unwrap();
+            let mut v: serde_json::Value =
+                serde_json::from_str(&bob_state.dump_state().unwrap()).unwrap();
+            v["recvChain"]["headIndex"] = serde_json::json!(951u64);
+            v["recvChain"]["messageKeys"] = sk_val.clone();
+            let loaded = TetraSessionState::load_state(&serde_json::to_string(&v).unwrap()).unwrap();
+            assert_eq!(loaded.skipped_key_count(), 950);
+            messenger.tetra_sessions.insert(
+                peer_tok,
+                TetraSessionStore::new(SessionEntry {
+                    prekey_hash: vec![peer_i],
+                    state: loaded,
+                }),
+            );
+        }
+
+        messenger.enforce_global_tetra_skipped_key_cap();
+        let total_after: usize = messenger
+            .tetra_sessions
+            .values()
+            .map(|s| s.default_session().state.skipped_key_count())
+            .sum();
+        assert!(
+            total_after <= crate::tetra::MAX_SKIPPED_KEYS_GLOBAL,
+            "global skipped keys {total_after} exceeded cap {}",
+            crate::tetra::MAX_SKIPPED_KEYS_GLOBAL
+        );
     }
 }

@@ -81,6 +81,7 @@ struct ParsedArgs {
     socket: PathBuf,
     state_dir: PathBuf,
     group: Option<String>,
+    allowed_uid: Option<u32>,
 }
 
 fn parse_args(args: &[String]) -> Result<ParsedArgs> {
@@ -88,6 +89,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs> {
     let mut socket = resolve_socket_path();
     let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
     let mut group: Option<String> = None;
+    let mut allowed_uid: Option<u32> = None;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 1usize;
@@ -122,6 +124,16 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs> {
                     .ok_or_else(|| IMessageError::Protocol("--group requires a group name".into()))?;
                 group = Some(v.clone());
             }
+            "--uid" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| IMessageError::Protocol("--uid requires a numeric UID".into()))?;
+                let uid: u32 = v
+                    .parse()
+                    .map_err(|_| IMessageError::Protocol(format!("invalid --uid '{v}'")))?;
+                allowed_uid = Some(uid);
+            }
             "-h" | "--help" | "help" => {
                 return Ok(ParsedArgs {
                     command: "help".into(),
@@ -130,6 +142,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs> {
                     socket,
                     state_dir,
                     group,
+                    allowed_uid,
                 });
             }
             "-V" | "--version" => {
@@ -140,6 +153,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs> {
                     socket,
                     state_dir,
                     group,
+                    allowed_uid,
                 });
             }
             other if other.starts_with("--") => {
@@ -167,6 +181,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs> {
         socket,
         state_dir,
         group,
+        allowed_uid,
     })
 }
 
@@ -174,7 +189,7 @@ fn print_help() {
     eprintln!("aurora-baa-signer {VERSION} - Apple Silicon Linux hardware SEP BAA signer");
     eprintln!();
     eprintln!("Usage:");
-    eprintln!("  aurora-baa-signer daemon [--socket PATH] [--state-dir DIR] [--group GROUP]");
+    eprintln!("  aurora-baa-signer daemon [--socket PATH] [--state-dir DIR] [--group GROUP] [--uid UID]");
     eprintln!("  aurora-baa-signer [--profile ids|apns] [--socket PATH] certs");
     eprintln!("  aurora-baa-signer [--profile ids|apns] [--socket PATH] sign <payload_b64>");
     eprintln!("  aurora-baa-signer [--profile ids|apns] [--socket PATH] self-test");
@@ -252,27 +267,39 @@ fn cmd_status(src: &SignerSource) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn cmd_daemon(socket: &Path, state_dir: &Path, group: Option<&str>) -> Result<()> {
-    use imsg::aurora_baa::rpc::{bind_socket, serve_listener};
+fn cmd_daemon(
+    socket: &Path,
+    state_dir: &Path,
+    group: Option<&str>,
+    allowed_uid: Option<u32>,
+) -> Result<()> {
+    use imsg::aurora_baa::rpc::{bind_socket_with_policy, serve_listener_with_policy};
     use imsg::aurora_baa::sep::SepKeyDevice;
     use std::sync::Arc;
 
     let sep = SepKeyDevice::open()?;
     let info = sep.info()?;
     let store = Arc::new(BaaStore::new(state_dir.to_path_buf(), Box::new(sep)));
-    let listener = bind_socket(socket, group)?;
+    let (listener, policy) = bind_socket_with_policy(socket, group, allowed_uid)?;
     eprintln!(
-        "aurora-baa-signer {VERSION}: listening on {} (state_dir={}, sep-key v{}, features=0x{:x})",
+        "aurora-baa-signer {VERSION}: listening on {} (state_dir={}, sep-key v{}, features=0x{:x}, allowed_gid={:?}, allowed_uids={:?})",
         socket.display(),
         state_dir.display(),
         info.version,
-        info.features
+        info.features,
+        policy.allowed_gid,
+        policy.allowed_uids
     );
-    serve_listener(listener, store)
+    serve_listener_with_policy(listener, store, policy)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn cmd_daemon(_socket: &Path, _state_dir: &Path, _group: Option<&str>) -> Result<()> {
+fn cmd_daemon(
+    _socket: &Path,
+    _state_dir: &Path,
+    _group: Option<&str>,
+    _allowed_uid: Option<u32>,
+) -> Result<()> {
     Err(IMessageError::Crypto(
         "aurora-baa-signer daemon requires Apple Silicon Linux with /dev/sep-key".into(),
     ))
@@ -290,7 +317,12 @@ fn run() -> Result<()> {
             println!("aurora-baa-signer {VERSION}");
             Ok(())
         }
-        "daemon" => cmd_daemon(&parsed.socket, &parsed.state_dir, parsed.group.as_deref()),
+        "daemon" => cmd_daemon(
+            &parsed.socket,
+            &parsed.state_dir,
+            parsed.group.as_deref(),
+            parsed.allowed_uid,
+        ),
         "certs" => {
             let src = SignerSource::open(parsed.socket, parsed.state_dir)?;
             cmd_certs(&src, parsed.profile)

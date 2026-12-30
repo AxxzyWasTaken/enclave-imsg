@@ -481,7 +481,13 @@ pub fn parse_transcript_background_command(bytes: &[u8]) -> Result<TranscriptBac
     let participants = d
         .get("p")
         .and_then(plist::Value::as_array)
-        .map(|a| a.iter().filter_map(plist::Value::as_string).map(str::to_owned).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(plist::Value::as_string)
+                .take(crate::messages::MAX_MESSAGE_PARTICIPANTS)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
     Ok(TranscriptBackgroundCommand {
         command_type: t,

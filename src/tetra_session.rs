@@ -949,11 +949,63 @@ impl TetraSessionState {
             }
         }
         chain.discard(u64::from(index));
+        self.enforce_skipped_key_cap(crate::tetra::MAX_SKIPPED_KEYS_PER_SESSION);
         if let Some(new_pub) = candidate_peer_id_pub {
             self.peer_id_pub = new_pub.to_vec();
         }
         let inner = open_inner(wire.ciphertext.as_deref().ok_or_else(|| crypto_err("missing ciphertext"))?, &message_key)?;
         inner.plaintext.ok_or_else(|| crypto_err("missing plaintext"))
+    }
+
+    /// Total number of skipped message keys retained across all chains in this session.
+    pub fn skipped_key_count(&self) -> usize {
+        self.send_chain
+            .as_ref()
+            .map_or(0, SymmetricChain::skipped_key_count)
+            + self
+                .recv_chain
+                .as_ref()
+                .map_or(0, SymmetricChain::skipped_key_count)
+            + self
+                .prev_generation
+                .as_ref()
+                .map_or(0, |g| g.recv_chain.skipped_key_count())
+    }
+
+    /// Deterministically trim oldest skipped message keys across this session
+    /// (evicting `prev_generation` first, then `recv_chain`, then `send_chain`)
+    /// until `self.skipped_key_count() <= max_total`.
+    pub fn enforce_skipped_key_cap(&mut self, max_total: usize) -> usize {
+        let mut total = self.skipped_key_count();
+        if total <= max_total {
+            return 0;
+        }
+        let mut evicted_total = 0usize;
+        if let Some(prev) = self.prev_generation.as_mut() {
+            let excess = total.saturating_sub(max_total);
+            let target = prev.recv_chain.skipped_key_count().saturating_sub(excess);
+            let evicted = prev.recv_chain.evict_oldest_keys(target, None);
+            total = total.saturating_sub(evicted);
+            evicted_total += evicted;
+        }
+        if total > max_total {
+            if let Some(recv) = self.recv_chain.as_mut() {
+                let excess = total.saturating_sub(max_total);
+                let target = recv.skipped_key_count().saturating_sub(excess);
+                let evicted = recv.evict_oldest_keys(target, None);
+                total = total.saturating_sub(evicted);
+                evicted_total += evicted;
+            }
+        }
+        if total > max_total {
+            if let Some(send) = self.send_chain.as_mut() {
+                let excess = total.saturating_sub(max_total);
+                let target = send.skipped_key_count().saturating_sub(excess);
+                let evicted = send.evict_oldest_keys(target, None);
+                evicted_total += evicted;
+            }
+        }
+        evicted_total
     }
 
     pub fn dump_state(&self) -> Result<String> {
@@ -1040,7 +1092,7 @@ impl TetraSessionState {
             let head_index = obj["headIndex"].as_u64().ok_or_else(|| crypto_err("headIndex"))?;
             let mut keys = std::collections::HashMap::new();
             if let serde_json::Value::Object(entries) = &obj["messageKeys"] {
-                if entries.len() > 2 * crate::tetra::MAX_SKIP as usize {
+                if entries.len() > crate::tetra::MAX_SKIPPED_KEYS_PER_CHAIN {
                     return Err(crypto_err("messageKeys exceeds the skip cap"));
                 }
                 for (index, key) in entries {
@@ -1092,6 +1144,65 @@ impl TetraSessionState {
             .unwrap_or_else(|| conversation_dst.clone());
         let recv_conversation_dst = opt_at(&value, "recvConversationDst")?
             .unwrap_or_else(|| conversation_dst.clone());
+        let send_chain = chain_at("sendChain")?;
+        let recv_chain = chain_at("recvChain")?;
+        let prev_generation = match value.get("prevGeneration") {
+            Some(obj) if obj.is_object() => {
+                let chain = match obj.get("recvChain") {
+                    Some(c) if c.is_object() => {
+                        let head_key = at(c, "headKey")?;
+                        let head_index = c["headIndex"]
+                            .as_u64()
+                            .ok_or_else(|| crypto_err("prev headIndex"))?;
+                        let mut keys = std::collections::HashMap::new();
+                        if let serde_json::Value::Object(entries) = &c["messageKeys"] {
+                            if entries.len() > crate::tetra::MAX_SKIPPED_KEYS_PER_CHAIN {
+                                return Err(crypto_err("prev messageKeys exceeds cap"));
+                            }
+                            for (index, key) in entries {
+                                let index = index
+                                    .parse::<u64>()
+                                    .map_err(|_| crypto_err("prev message key index"))?;
+                                let bytes = b64
+                                    .decode(
+                                        key.as_str()
+                                            .ok_or_else(|| crypto_err("prev message key"))?,
+                                    )
+                                    .map_err(|e| crypto_err(format!("prev key: {e}")))?;
+                                if bytes.len() != 32 {
+                                    return Err(crypto_err("prev message key must be 32 bytes"));
+                                }
+                                keys.insert(index, bytes);
+                            }
+                        }
+                        SymmetricChain::from_state(head_key, head_index, keys)?
+                    }
+                    _ => return Err(crypto_err("prevGeneration missing recvChain")),
+                };
+                Some(PrevGeneration {
+                    peer_ecdh_public: len32(
+                        "prevGeneration.peerEcdhPublic",
+                        at(obj, "peerEcdhPublic")?,
+                    )?,
+                    recv_chain: chain,
+                })
+            }
+            _ => None,
+        };
+        let total_skipped = send_chain
+            .as_ref()
+            .map_or(0, SymmetricChain::skipped_key_count)
+            + recv_chain
+                .as_ref()
+                .map_or(0, SymmetricChain::skipped_key_count)
+            + prev_generation
+                .as_ref()
+                .map_or(0, |g| g.recv_chain.skipped_key_count());
+        if total_skipped > crate::tetra::MAX_SKIPPED_KEYS_PER_SESSION {
+            return Err(crypto_err(
+                "session total skipped messageKeys exceeds per-session cap",
+            ));
+        }
         Ok(Self {
             role,
             conversation_dst,
@@ -1114,8 +1225,8 @@ impl TetraSessionState {
             refresh_pending: value["refreshPending"].as_bool().unwrap_or(false),
             my_kem768_public: opt_at(&value, "myKem768Public")?,
             cur_kem_encap: opt_at(&value, "curKemEncap")?,
-            send_chain: chain_at("sendChain")?,
-            recv_chain: chain_at("recvChain")?,
+            send_chain,
+            recv_chain,
             send_index: value["sendIndex"].as_u64().ok_or_else(|| crypto_err("sendIndex"))?,
             initiation,
             kem_counter: u32::try_from(
@@ -1124,46 +1235,7 @@ impl TetraSessionState {
             .map_err(|_| crypto_err("kemCounter exceeds u32"))?,
             last_rekey: value["lastRekey"].as_u64()
                 .map(|secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)),
-            prev_generation: match value.get("prevGeneration") {
-                Some(obj) if obj.is_object() => {
-                    let chain = match obj.get("recvChain") {
-                        Some(c) if c.is_object() => {
-                            let head_key = at(c, "headKey")?;
-                            let head_index = c["headIndex"]
-                                .as_u64()
-                                .ok_or_else(|| crypto_err("prev headIndex"))?;
-                            let mut keys = std::collections::HashMap::new();
-                            if let serde_json::Value::Object(entries) = &c["messageKeys"] {
-                                if entries.len() > 2 * crate::tetra::MAX_SKIP as usize {
-                                    return Err(crypto_err("prev messageKeys exceeds cap"));
-                                }
-                                for (index, key) in entries {
-                                    let index = index
-                                        .parse::<u64>()
-                                        .map_err(|_| crypto_err("prev message key index"))?;
-                                    let bytes = b64
-                                        .decode(
-                                            key.as_str()
-                                                .ok_or_else(|| crypto_err("prev message key"))?,
-                                        )
-                                        .map_err(|e| crypto_err(format!("prev key: {e}")))?;
-                                    keys.insert(index, bytes);
-                                }
-                            }
-                            SymmetricChain::from_state(head_key, head_index, keys)?
-                        }
-                        _ => return Err(crypto_err("prevGeneration missing recvChain")),
-                    };
-                    Some(PrevGeneration {
-                        peer_ecdh_public: len32(
-                            "prevGeneration.peerEcdhPublic",
-                            at(obj, "peerEcdhPublic")?,
-                        )?,
-                        recv_chain: chain,
-                    })
-                }
-                _ => None,
-            },
+            prev_generation,
         })
     }
 }
@@ -1782,5 +1854,42 @@ mod tests {
             b"m2-rotated"
         );
         assert_eq!(bob_state.peer_id_pub, alice_new_pub.to_vec());
+    }
+
+    #[test]
+    fn load_state_rejects_oversized_skipped_key_maps() {
+        let alice = NgmIdentity::generate().unwrap();
+        let bob = NgmIdentity::generate().unwrap();
+        let alice_pub = alice.device_public_compact();
+        let bob_pub = bob.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob, &bob_pub).unwrap();
+        let ids = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: vec![0x11; 32],
+            sender_id_pub: alice_pub.to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: vec![0x22; 32],
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+        let mut alice_state = TetraSessionState::from_sender(&alice, &bob_bundle, &ids).unwrap();
+        let m1 = alice_state.seal_message(&alice, b"hi").unwrap();
+        let mut bob_state =
+            TetraSessionState::from_receiver_wire(&bob, m1.wire(), &ids, &alice_pub).unwrap();
+        bob_state.open_message(&m1).unwrap();
+
+        let dumped = bob_state.dump_state().unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&dumped).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let key_b64 = b64.encode([0x33u8; 32]);
+        let mut big_map = serde_json::Map::new();
+        for i in 0..=(crate::tetra::MAX_SKIPPED_KEYS_PER_CHAIN as u64) {
+            big_map.insert(i.to_string(), serde_json::Value::String(key_b64.clone()));
+        }
+        v["recvChain"]["messageKeys"] = serde_json::Value::Object(big_map);
+        let tampered = serde_json::to_string(&v).unwrap();
+        assert!(
+            TetraSessionState::load_state(&tampered).is_err(),
+            "load_state must reject messageKeys exceeding MAX_SKIPPED_KEYS_PER_CHAIN"
+        );
     }
 }

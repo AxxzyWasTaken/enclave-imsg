@@ -28,8 +28,20 @@ use zeroize::{Zeroize, Zeroizing};
 /// Maximum attachment download size (256 MiB).
 pub const MAX_MMCS_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 
+/// Default streamed attachment download cap (100 MiB).
+pub const DEFAULT_ATTACHMENT_MAX_BYTES: usize = 100 * 1024 * 1024;
+
+/// Maximum streamed size for an MMCS-offloaded APNs message payload (8 MiB).
+pub const MAX_OFFLOADED_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+
 /// Maximum protobuf metadata response size (16 MiB).
 pub const MAX_MMCS_META_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of MMCS containers retained concurrently in an assembly LRU cache.
+pub const MAX_CONTAINER_CACHE_ENTRIES: usize = 8;
+
+/// Maximum total bytes retained concurrently across cached MMCS containers (64 MiB).
+pub const MAX_CONTAINER_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum attempts for idempotent MMCS HTTP operations (1 initial + 2 retries).
 const MMCS_MAX_ATTEMPTS: usize = 3;
@@ -368,7 +380,7 @@ where
     )))
 }
 
-/// Allowed Apple domains for MMCS content and gateway hosts.
+/// Allowed Apple-owned domains for untrusted/sender-supplied MMCS URLs and gateway hosts.
 const ALLOWED_APPLE_MMCS_DOMAINS: &[&str] = &[
     "icloud-content.com",
     "icloud.com",
@@ -377,6 +389,12 @@ const ALLOWED_APPLE_MMCS_DOMAINS: &[&str] = &[
     "mzstatic.com",
     "cdn-apple.com",
     "me.com",
+];
+
+/// Additional cloud-storage domains that Apple's authenticated `AuthorizeGetResponse` /
+/// `AuthorizePutResponse` container requests may reference (never permitted for
+/// untrusted sender-supplied MMCS URLs).
+const ALLOWED_CONTAINER_STORAGE_DOMAINS: &[&str] = &[
     "content-storage-download.googleapis.com",
 ];
 
@@ -393,6 +411,15 @@ pub fn mmcs_agent() -> ureq::Agent {
         .redirects(0)
         .tls_config(crate::tls::apple_tls_config())
         .build()
+}
+
+fn host_matches_domain_list(lower: &str, domains: &[&str]) -> bool {
+    domains.iter().any(|suffix| {
+        lower == *suffix
+            || (lower.len() > suffix.len()
+                && lower.ends_with(suffix)
+                && lower.as_bytes()[lower.len() - suffix.len() - 1] == b'.')
+    })
 }
 
 fn is_apple_cloud_s3_or_blob_host(lower: &str) -> bool {
@@ -414,13 +441,7 @@ fn is_apple_cloud_s3_or_blob_host(lower: &str) -> bool {
     }
 }
 
-/// Validate a bare hostname against strict Apple MMCS host policy.
-///
-/// Rejects empty hosts, IP literals, path/query/fragment/port/CRLF/backslash
-/// characters (`?`, `#`, `:`, `\r`, `\n`, `\`, `/`, `@`), and any host outside
-/// Apple's MMCS/iCloud domains (including Apple's GCS, AWS S3, and Azure Blob
-/// MMCS chunk storage hosts).
-pub fn validate_apple_mmcs_host(host: &str) -> Result<()> {
+fn validate_mmcs_host_syntax(host: &str) -> Result<String> {
     if host.is_empty() || host.len() > 253 {
         return Err(IMessageError::Protocol(format!(
             "invalid MMCS host length: {}",
@@ -453,14 +474,18 @@ pub fn validate_apple_mmcs_host(host: &str) -> Result<()> {
             "IP literal not allowed as MMCS host: {host}"
         )));
     }
-    let lower = host.to_ascii_lowercase();
-    let allowed = ALLOWED_APPLE_MMCS_DOMAINS.iter().any(|suffix| {
-        lower == *suffix
-            || (lower.len() > suffix.len()
-                && lower.ends_with(suffix)
-                && lower.as_bytes()[lower.len() - suffix.len() - 1] == b'.')
-    }) || is_apple_cloud_s3_or_blob_host(&lower);
-    if !allowed {
+    Ok(host.to_ascii_lowercase())
+}
+
+/// Validate a bare hostname against strict Apple-owned MMCS host policy.
+///
+/// Rejects empty hosts, IP literals, path/query/fragment/port/CRLF/backslash
+/// characters (`?`, `#`, `:`, `\r`, `\n`, `\`, `/`, `@`), and any host outside
+/// Apple-owned MMCS/iCloud domains (rejects arbitrary third-party S3, Azure
+/// Blob, and GCS buckets for untrusted sender-supplied URLs).
+pub fn validate_apple_mmcs_host(host: &str) -> Result<()> {
+    let lower = validate_mmcs_host_syntax(host)?;
+    if !host_matches_domain_list(&lower, ALLOWED_APPLE_MMCS_DOMAINS) {
         return Err(IMessageError::Protocol(format!(
             "non-Apple MMCS host rejected: {host}"
         )));
@@ -468,11 +493,27 @@ pub fn validate_apple_mmcs_host(host: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a full MMCS URL against strict HTTPS and Apple domain policy.
-///
-/// Rejects CRLF, backslashes, fragments (`#`), userinfo (`@`), non-HTTPS schemes
-/// (unless `allow_insecure_http` is set for loopback testing), and non-Apple hosts.
-pub fn validate_apple_mmcs_url(url: &str, allow_insecure_http: bool) -> Result<()> {
+/// Validate a chunk-container hostname returned by an authenticated Apple
+/// `AuthorizeGetResponse` / `AuthorizePutResponse`. Permits Apple-owned MMCS
+/// domains plus Apple's cloud chunk-storage backends (GCS, S3, Azure Blob).
+pub(crate) fn validate_mmcs_container_host(host: &str) -> Result<()> {
+    let lower = validate_mmcs_host_syntax(host)?;
+    let allowed = host_matches_domain_list(&lower, ALLOWED_APPLE_MMCS_DOMAINS)
+        || host_matches_domain_list(&lower, ALLOWED_CONTAINER_STORAGE_DOMAINS)
+        || is_apple_cloud_s3_or_blob_host(&lower);
+    if !allowed {
+        return Err(IMessageError::Protocol(format!(
+            "non-Apple MMCS container host rejected: {host}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_mmcs_url_inner(
+    url: &str,
+    allow_insecure_http: bool,
+    allow_cloud_container_hosts: bool,
+) -> Result<()> {
     if url.is_empty() || url.len() > 8192 {
         return Err(IMessageError::Protocol("invalid MMCS URL length".into()));
     }
@@ -547,7 +588,11 @@ pub fn validate_apple_mmcs_url(url: &str, allow_insecure_http: bool) -> Result<(
                 )));
             }
         }
-        validate_apple_mmcs_host(host)?;
+        if allow_cloud_container_hosts {
+            validate_mmcs_container_host(host)?;
+        } else {
+            validate_apple_mmcs_host(host)?;
+        }
     }
 
     if !path_and_query.is_empty() && !path_and_query.starts_with('/') {
@@ -556,6 +601,24 @@ pub fn validate_apple_mmcs_url(url: &str, allow_insecure_http: bool) -> Result<(
         ));
     }
     Ok(())
+}
+
+/// Validate a full MMCS URL against strict HTTPS and Apple-owned domain policy.
+///
+/// Rejects CRLF, backslashes, fragments (`#`), userinfo (`@`), non-HTTPS schemes
+/// (unless `allow_insecure_http` is set for loopback testing), and non-Apple hosts.
+pub fn validate_apple_mmcs_url(url: &str, allow_insecure_http: bool) -> Result<()> {
+    validate_mmcs_url_inner(url, allow_insecure_http, false)
+}
+
+/// Return `true` if `url` is a valid HTTPS URL pointing to an Apple-owned MMCS domain.
+pub fn is_apple_owned_mmcs_url(url: &str) -> bool {
+    validate_apple_mmcs_url(url, false).is_ok()
+}
+
+/// Return `true` if `url` is a valid loopback HTTP test URL (`http://127.0.0.1...` or `http://localhost...`).
+pub(crate) fn is_loopback_http_url(url: &str) -> bool {
+    url.starts_with("http://") && validate_apple_mmcs_url(url, true).is_ok()
 }
 
 /// Validate a path segment (such as `mmcs_owner`) against path traversal or injection.
@@ -613,7 +676,7 @@ pub fn build_container_url(
         }
     };
     let url = format!("{scheme}://{}{port_suffix}{path}", req.domain);
-    validate_apple_mmcs_url(&url, allow_insecure_http)?;
+    validate_mmcs_url_inner(&url, allow_insecure_http, true)?;
     Ok(url)
 }
 
@@ -1155,33 +1218,112 @@ pub fn authorize_get(
     Ok(parsed)
 }
 
+/// Strict allowlist of HTTP request headers forwarded from an MMCS
+/// `AuthorizeGetResponse` container descriptor on container `GET` requests.
+fn is_allowed_container_get_header(name: &str) -> bool {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "accept"
+            | "authorization"
+            | "date"
+            | "range"
+            | "x-amz-content-sha256"
+            | "x-amz-date"
+            | "x-amz-security-token"
+            | "x-apple-mmcs-auth"
+            | "x-apple-mmcs-dataclass"
+            | "x-apple-mmcs-plist-sha256"
+            | "x-apple-mmcs-plist-version"
+            | "x-apple-mmcs-proto-version"
+            | "x-apple-mme-dsid"
+            | "x-apple-request-uuid"
+            | "x-goog-date"
+            | "x-ms-date"
+            | "x-ms-version"
+    )
+}
+
+/// Bounded LRU cache for MMCS chunk containers during attachment assembly.
+/// Caps both concurrent container count and total retained bytes.
+struct BoundedContainerCache {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    entries: std::collections::VecDeque<(usize, Vec<u8>)>,
+}
+
+impl BoundedContainerCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes,
+            total_bytes: 0,
+            entries: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get_or_fetch<F>(&mut self, cidx: usize, fetch: F) -> Result<&[u8]>
+    where
+        F: FnOnce() -> Result<Vec<u8>>,
+    {
+        if let Some(pos) = self.entries.iter().position(|(idx, _)| *idx == cidx) {
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+            return Ok(self.entries.back().expect("just pushed").1.as_slice());
+        }
+
+        let bytes = fetch()?;
+        let new_len = bytes.len();
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(new_len) > self.max_bytes)
+        {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(new_len);
+        self.entries.push_back((cidx, bytes));
+        Ok(self.entries.back().expect("just pushed").1.as_slice())
+    }
+}
+
 fn fetch_container_bytes(
     agent: &ureq::Agent,
     container: &mmcs_proto::Container,
     user_agent: Option<&str>,
     allow_insecure_http: bool,
+    max_bytes: usize,
 ) -> Result<Vec<u8>> {
     let http_req = container
         .request
         .as_ref()
         .ok_or_else(|| IMessageError::Protocol("MMCS container missing HttpRequest".into()))?;
     let url = build_container_url(http_req, allow_insecure_http)?;
-    let method = if http_req.method.is_empty() {
-        "GET"
-    } else {
-        http_req.method.as_str()
-    };
+    if !http_req.method.is_empty() && !http_req.method.eq_ignore_ascii_case("GET") {
+        log::warn!(
+            "MMCS container requested non-GET method {:?}; forcing GET",
+            http_req.method
+        );
+    }
     let resp = call_with_retry("MMCS container GET", || {
-        let mut req = agent.request(method, &url);
+        // Always force GET regardless of response-supplied HttpRequest.method.
+        let mut req = agent.get(&url);
         if let Some(ua) = user_agent {
             req = req.set("User-Agent", ua);
         }
         for h in &http_req.headers {
-            if !h.name.is_empty()
-                && !h.name.contains('\r')
-                && !h.name.contains('\n')
-                && !h.value.contains('\r')
-                && !h.value.contains('\n')
+            if is_allowed_container_get_header(&h.name)
+                && !h.value.chars().any(|c| c.is_control())
             {
                 req = req.set(&h.name, &h.value);
             }
@@ -1192,11 +1334,13 @@ fn fetch_container_bytes(
             } else {
                 format!("{} {}", container.auth_part1, container.auth_part2)
             };
-            req = req.set("X-Apple-mmcs-Auth", &auth);
+            if !auth.chars().any(|c| c.is_control()) {
+                req = req.set("X-Apple-mmcs-Auth", &auth);
+            }
         }
         req.call()
     })?;
-    read_bounded(resp, MAX_MMCS_DOWNLOAD_BYTES)
+    read_bounded(resp, max_bytes)
 }
 
 fn slice_container_chunk<'a>(
@@ -1229,15 +1373,18 @@ fn slice_container_chunk<'a>(
     Ok(&container_bytes[offset..end])
 }
 
-/// Download raw bytes from a direct pre-authorized MMCS V1 URL without decrypting.
-pub fn download_raw_v1_direct(
+/// Download raw bytes from a direct pre-authorized MMCS V1 URL without decrypting,
+/// enforcing `max_bytes` on the actual streamed response body.
+pub fn download_raw_v1_direct_bounded(
     agent: &ureq::Agent,
     cfg: &crate::mmcs_upload::MmcsConfig,
     url: &str,
     mmcs_owner: &str,
     signature: &[u8],
     auth_token: &str,
+    max_bytes: usize,
 ) -> Result<Vec<u8>> {
+    let limit = max_bytes.min(MAX_MMCS_DOWNLOAD_BYTES);
     validate_apple_mmcs_url(url, cfg.allow_insecure_http)?;
     let sig_hex = hex::encode_upper(signature);
     let auth_header = format!("{sig_hex} {mmcs_owner} {auth_token}");
@@ -1255,7 +1402,27 @@ pub fn download_raw_v1_direct(
             .set("User-Agent", &cfg.user_agent)
             .call()
     })?;
-    read_bounded(resp, MAX_MMCS_DOWNLOAD_BYTES)
+    read_bounded(resp, limit)
+}
+
+/// Download raw bytes from a direct pre-authorized MMCS V1 URL without decrypting.
+pub fn download_raw_v1_direct(
+    agent: &ureq::Agent,
+    cfg: &crate::mmcs_upload::MmcsConfig,
+    url: &str,
+    mmcs_owner: &str,
+    signature: &[u8],
+    auth_token: &str,
+) -> Result<Vec<u8>> {
+    download_raw_v1_direct_bounded(
+        agent,
+        cfg,
+        url,
+        mmcs_owner,
+        signature,
+        auth_token,
+        MAX_MMCS_DOWNLOAD_BYTES,
+    )
 }
 
 /// Download a direct pre-authorized MMCS V1 URL and decrypt with AES-256-CTR (zero IV).
@@ -1273,12 +1440,15 @@ pub fn download_v1_direct(
 }
 
 /// Download and assemble raw MMCS V1 bytes from an already-decoded
-/// [`mmcs_proto::AuthorizeGetResponse`] without applying AES-256-CTR decryption.
-pub fn download_raw_attachment_from_response(
+/// [`mmcs_proto::AuthorizeGetResponse`] without applying AES-256-CTR decryption,
+/// enforcing `max_bytes` on both container fetches and assembled bytes.
+pub fn download_raw_attachment_from_response_bounded(
     agent: &ureq::Agent,
     cfg: &crate::mmcs_upload::MmcsConfig,
     auth_resp: &mmcs_proto::AuthorizeGetResponse,
+    max_bytes: usize,
 ) -> Result<Vec<u8>> {
+    let limit = max_bytes.min(MAX_MMCS_DOWNLOAD_BYTES);
     let body = auth_resp
         .body
         .as_ref()
@@ -1288,7 +1458,10 @@ pub fn download_raw_attachment_from_response(
         .first()
         .ok_or_else(|| IMessageError::Protocol("MMCS AuthorizeGetResponse has no references".into()))?;
 
-    let mut container_cache: Vec<Option<Vec<u8>>> = vec![None; body.containers.len()];
+    let mut container_cache = BoundedContainerCache::new(
+        MAX_CONTAINER_CACHE_ENTRIES,
+        MAX_CONTAINER_CACHE_BYTES.min(limit.max(MAX_CONTAINER_CACHE_BYTES / 8)),
+    );
     let mut assembled = Vec::new();
     for cref in &refs.chunk_references {
         let cidx = cref.container_index as usize;
@@ -1296,27 +1469,38 @@ pub fn download_raw_attachment_from_response(
         let container = body.containers.get(cidx).ok_or_else(|| {
             IMessageError::Protocol(format!("MMCS container_index {cidx} out of range"))
         })?;
-        if container_cache[cidx].is_none() {
-            container_cache[cidx] = Some(fetch_container_bytes(
+        let container_bytes = container_cache.get_or_fetch(cidx, || {
+            fetch_container_bytes(
                 agent,
                 container,
                 Some(&cfg.user_agent),
                 cfg.allow_insecure_http,
-            )?);
-        }
+                limit,
+            )
+        })?;
         let chunk_wrapper = container.chunks.get(kidx).ok_or_else(|| {
             IMessageError::Protocol(format!("MMCS chunk_index {kidx} out of range"))
         })?;
-        let raw_chunk = slice_container_chunk(container_cache[cidx].as_ref().unwrap(), chunk_wrapper)?;
-        if assembled.len().saturating_add(raw_chunk.len()) > MAX_MMCS_DOWNLOAD_BYTES {
-            return Err(IMessageError::Protocol(
-                "MMCS V1 assembled attachment exceeds size limit".into(),
-            ));
+        let raw_chunk = slice_container_chunk(container_bytes, chunk_wrapper)?;
+        if assembled.len().saturating_add(raw_chunk.len()) > limit {
+            return Err(IMessageError::Protocol(format!(
+                "MMCS V1 assembled attachment exceeds size limit of {limit} bytes"
+            )));
         }
         assembled.extend_from_slice(raw_chunk);
     }
 
     Ok(assembled)
+}
+
+/// Download and assemble raw MMCS V1 bytes from an already-decoded
+/// [`mmcs_proto::AuthorizeGetResponse`] without applying AES-256-CTR decryption.
+pub fn download_raw_attachment_from_response(
+    agent: &ureq::Agent,
+    cfg: &crate::mmcs_upload::MmcsConfig,
+    auth_resp: &mmcs_proto::AuthorizeGetResponse,
+) -> Result<Vec<u8>> {
+    download_raw_attachment_from_response_bounded(agent, cfg, auth_resp, MAX_MMCS_DOWNLOAD_BYTES)
 }
 
 /// Download and decrypt a V1 MMCS attachment from an already-decoded
@@ -1332,6 +1516,32 @@ pub fn download_attachment_from_response(
 }
 
 /// Download and assemble raw iMessage V1 MMCS bytes (`AuthorizeGet` + chunk assembly,
+/// falling back to direct GET) without applying AES-256-CTR decryption, enforcing
+/// `max_bytes` on the actual streamed response body.
+pub fn download_raw_attachment_bounded(
+    agent: &ureq::Agent,
+    cfg: &crate::mmcs_upload::MmcsConfig,
+    mmcs_url: &str,
+    mmcs_owner: &str,
+    signature: &[u8],
+    auth_token: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let limit = max_bytes.min(MAX_MMCS_DOWNLOAD_BYTES);
+    validate_apple_mmcs_url(mmcs_url, cfg.allow_insecure_http)?;
+    let auth_resp = match authorize_get(agent, cfg, mmcs_url, mmcs_owner, signature, auth_token, 81)
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return download_raw_v1_direct_bounded(
+                agent, cfg, mmcs_url, mmcs_owner, signature, auth_token, limit,
+            );
+        }
+    };
+    download_raw_attachment_from_response_bounded(agent, cfg, &auth_resp, limit)
+}
+
+/// Download and assemble raw iMessage V1 MMCS bytes (`AuthorizeGet` + chunk assembly,
 /// falling back to direct GET) without applying AES-256-CTR decryption.
 pub fn download_raw_attachment(
     agent: &ureq::Agent,
@@ -1341,17 +1551,38 @@ pub fn download_raw_attachment(
     signature: &[u8],
     auth_token: &str,
 ) -> Result<Vec<u8>> {
-    validate_apple_mmcs_url(mmcs_url, cfg.allow_insecure_http)?;
-    let auth_resp = match authorize_get(agent, cfg, mmcs_url, mmcs_owner, signature, auth_token, 81)
-    {
-        Ok(r) => r,
-        Err(_) => {
-            return download_raw_v1_direct(
-                agent, cfg, mmcs_url, mmcs_owner, signature, auth_token,
-            );
-        }
-    };
-    download_raw_attachment_from_response(agent, cfg, &auth_resp)
+    download_raw_attachment_bounded(
+        agent,
+        cfg,
+        mmcs_url,
+        mmcs_owner,
+        signature,
+        auth_token,
+        MAX_MMCS_DOWNLOAD_BYTES,
+    )
+}
+
+/// Download and decrypt an iMessage V1 MMCS attachment with an explicit streamed byte cap.
+pub fn download_attachment_bounded(
+    agent: &ureq::Agent,
+    cfg: &crate::mmcs_upload::MmcsConfig,
+    mmcs_url: &str,
+    mmcs_owner: &str,
+    signature: &[u8],
+    auth_token: &str,
+    decryption_key: &[u8; 32],
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let ciphertext = download_raw_attachment_bounded(
+        agent,
+        cfg,
+        mmcs_url,
+        mmcs_owner,
+        signature,
+        auth_token,
+        max_bytes,
+    )?;
+    Ok(decrypt_v1_attachment(decryption_key, &ciphertext))
 }
 
 /// Download and decrypt an iMessage V1 MMCS attachment (`AuthorizeGet` + chunk assembly
@@ -1412,7 +1643,10 @@ pub fn decrypt_v2_from_response(
         .or_else(|| body.references.first())
         .ok_or_else(|| IMessageError::Protocol("MMCS V2 response missing chunk references".into()))?;
 
-    let mut container_cache: Vec<Option<Vec<u8>>> = vec![None; body.containers.len()];
+    let mut container_cache = BoundedContainerCache::new(
+        MAX_CONTAINER_CACHE_ENTRIES,
+        MAX_CONTAINER_CACHE_BYTES,
+    );
 
     let mut load_chunk = |cidx: usize,
                           kidx: usize|
@@ -1420,18 +1654,19 @@ pub fn decrypt_v2_from_response(
         let container = body.containers.get(cidx).ok_or_else(|| {
             IMessageError::Protocol(format!("MMCS V2 container_index {cidx} out of range"))
         })?;
-        if container_cache[cidx].is_none() {
-            container_cache[cidx] = Some(fetch_container_bytes(
+        let container_bytes = container_cache.get_or_fetch(cidx, || {
+            fetch_container_bytes(
                 agent,
                 container,
                 user_agent,
                 allow_insecure_http,
-            )?);
-        }
+                MAX_MMCS_DOWNLOAD_BYTES,
+            )
+        })?;
         let wrapper = container.chunks.get(kidx).ok_or_else(|| {
             IMessageError::Protocol(format!("MMCS V2 chunk_index {kidx} out of range"))
         })?;
-        let bytes = slice_container_chunk(container_cache[cidx].as_ref().unwrap(), wrapper)?;
+        let bytes = slice_container_chunk(container_bytes, wrapper)?;
         Ok((bytes.to_vec(), wrapper.clone()))
     };
 
@@ -1509,7 +1744,10 @@ fn decrypt_record_asset_containers_with_clear_key(
         })?,
     };
 
-    let mut container_cache: Vec<Option<Vec<u8>>> = vec![None; body.containers.len()];
+    let mut container_cache = BoundedContainerCache::new(
+        MAX_CONTAINER_CACHE_ENTRIES,
+        MAX_CONTAINER_CACHE_BYTES,
+    );
     let mut out = Vec::new();
     for cref in &refs.chunk_references {
         let cidx = cref.container_index as usize;
@@ -1517,18 +1755,19 @@ fn decrypt_record_asset_containers_with_clear_key(
         let container = body.containers.get(cidx).ok_or_else(|| {
             IMessageError::Protocol(format!("CloudKit asset container_index {cidx} out of range"))
         })?;
-        if container_cache[cidx].is_none() {
-            container_cache[cidx] = Some(fetch_container_bytes(
+        let container_bytes = container_cache.get_or_fetch(cidx, || {
+            fetch_container_bytes(
                 agent,
                 container,
                 None,
                 allow_insecure_http,
-            )?);
-        }
+                MAX_MMCS_DOWNLOAD_BYTES,
+            )
+        })?;
         let wrapper = container.chunks.get(kidx).ok_or_else(|| {
             IMessageError::Protocol(format!("CloudKit asset chunk_index {kidx} out of range"))
         })?;
-        let ct_chunk = slice_container_chunk(container_cache[cidx].as_ref().unwrap(), wrapper)?;
+        let ct_chunk = slice_container_chunk(container_bytes, wrapper)?;
         let enc_key_bytes = wrapper
             .meta
             .as_ref()
@@ -1988,12 +2227,22 @@ mod tests {
         let ctr_key: [u8; 32] = okm[64..96].try_into().unwrap();
         let ct21 = aes256_ctr_crypt(&ctr_key, &iv, chunk_pt);
         assert_eq!(decrypt_v2_chunk(&chunk_key, &id21_wire, &ct21).unwrap(), chunk_pt);
-        assert!(validate_apple_mmcs_host("gcs-us-00003.content-storage-download.googleapis.com").is_ok());
-        assert!(validate_apple_mmcs_host("us-std-00001.s3.dualstack.us-east-1.amazonaws.com").is_ok());
-        assert!(validate_apple_mmcs_host("us-std-00001.s3.us-east-1.amazonaws.com").is_ok());
-        assert!(validate_apple_mmcs_host("applebucket.blob.core.windows.net").is_ok());
+        // Untrusted sender-supplied URLs MUST reject arbitrary third-party S3/Azure/GCS hosts.
+        assert!(validate_apple_mmcs_host("gcs-us-00003.content-storage-download.googleapis.com").is_err());
+        assert!(validate_apple_mmcs_host("us-std-00001.s3.dualstack.us-east-1.amazonaws.com").is_err());
+        assert!(validate_apple_mmcs_host("us-std-00001.s3.us-east-1.amazonaws.com").is_err());
+        assert!(validate_apple_mmcs_host("applebucket.blob.core.windows.net").is_err());
         assert!(validate_apple_mmcs_host("evil.amazonaws.com").is_err());
         assert!(validate_apple_mmcs_host("s3.dualstack.us-east-1.amazonaws.com").is_err());
+
+        // Apple-server-returned AuthorizeGetResponse container storage hosts remain permitted
+        // strictly inside `validate_mmcs_container_host`.
+        assert!(validate_mmcs_container_host("gcs-us-00003.content-storage-download.googleapis.com").is_ok());
+        assert!(validate_mmcs_container_host("us-std-00001.s3.dualstack.us-east-1.amazonaws.com").is_ok());
+        assert!(validate_mmcs_container_host("us-std-00001.s3.us-east-1.amazonaws.com").is_ok());
+        assert!(validate_mmcs_container_host("applebucket.blob.core.windows.net").is_ok());
+        assert!(validate_mmcs_container_host("evil.amazonaws.com").is_err());
+        assert!(validate_mmcs_container_host("s3.dualstack.us-east-1.amazonaws.com").is_err());
     }
 
     #[test]
@@ -2252,5 +2501,129 @@ mod tests {
             false,
         );
         assert!(err.is_err(), "mismatched file_signature must fail closed");
+    }
+
+    #[test]
+    fn fetch_container_bytes_forces_get_and_enforces_header_allowlist_and_bounds() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_req = Arc::new(Mutex::new(String::new()));
+        let cap_srv = Arc::clone(&captured_req);
+
+        let srv = std::thread::spawn(move || {
+            // Request 1: crafted POST + disallowed headers -> must arrive as GET with only allowlisted headers.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s1.read(&mut buf).unwrap_or(0);
+            *cap_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+            );
+
+            // Request 2: response exceeding max_bytes cap (no Content-Length, streamed).
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = s2.read(&mut buf);
+            let _ = s2.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789ABCDEF");
+        });
+
+        let container = mmcs_proto::Container {
+            request: Some(mmcs_proto::HttpRequest {
+                domain: "127.0.0.1".into(),
+                port: u32::from(addr.port()),
+                method: "DELETE".into(),
+                path: "/chunk-container".into(),
+                scheme: "http".into(),
+                headers: vec![
+                    mmcs_proto::http_request::Header {
+                        name: "Range".into(),
+                        value: "bytes=0-9".into(),
+                    },
+                    mmcs_proto::http_request::Header {
+                        name: "Cookie".into(),
+                        value: "session=stolen".into(),
+                    },
+                    mmcs_proto::http_request::Header {
+                        name: "X-Evil-Header".into(),
+                        value: "injected".into(),
+                    },
+                    mmcs_proto::http_request::Header {
+                        name: "X-Forwarded-For".into(),
+                        value: "127.0.0.1".into(),
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let bytes = fetch_container_bytes(&agent, &container, Some("EnclaveTest/1.0"), true, 64)
+            .unwrap();
+        assert_eq!(bytes, b"0123456789");
+
+        let raw_req = captured_req.lock().unwrap().clone();
+        let first_line = raw_req.lines().next().unwrap_or("");
+        assert!(
+            first_line.starts_with("GET /chunk-container "),
+            "fetch_container_bytes must force GET, got: {first_line:?}"
+        );
+        let lower_req = raw_req.to_ascii_lowercase();
+        assert!(lower_req.contains("range: bytes=0-9"));
+        assert!(!lower_req.contains("cookie:"));
+        assert!(!lower_req.contains("x-evil-header:"));
+        assert!(!lower_req.contains("x-forwarded-for:"));
+
+        // Streamed response larger than max_bytes (8 bytes) MUST be rejected.
+        let over_err = fetch_container_bytes(&agent, &container, None, true, 8)
+            .expect_err("response exceeding max_bytes must fail");
+        assert!(over_err.to_string().contains("exceeded limit"));
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn bounded_container_cache_enforces_entry_and_byte_limits() {
+        let mut cache = BoundedContainerCache::new(2, 16);
+        assert_eq!(cache.get_or_fetch(0, || Ok(vec![1u8; 8])).unwrap().len(), 8);
+        assert_eq!(cache.get_or_fetch(1, || Ok(vec![2u8; 8])).unwrap().len(), 8);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_bytes, 16);
+
+        // Accessing 0 promotes it to MRU so inserting 2 evicts LRU entry 1.
+        assert_eq!(cache.get_or_fetch(0, || unreachable!()).unwrap(), &[1u8; 8]);
+        assert_eq!(cache.get_or_fetch(2, || Ok(vec![3u8; 8])).unwrap(), &[3u8; 8]);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_bytes, 16);
+        assert!(cache.entries.iter().any(|(idx, _)| *idx == 0));
+        assert!(cache.entries.iter().any(|(idx, _)| *idx == 2));
+        assert!(!cache.entries.iter().any(|(idx, _)| *idx == 1));
+
+        // Byte-budget eviction: adding a 12-byte entry evicts until <= 16 bytes.
+        assert_eq!(cache.get_or_fetch(3, || Ok(vec![4u8; 12])).unwrap().len(), 12);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.total_bytes, 12);
+    }
+
+    #[test]
+    fn sender_mmcs_urls_reject_third_party_s3_and_azure_buckets() {
+        for bad_url in [
+            "https://attacker-bucket.s3.amazonaws.com/payload",
+            "https://attacker-bucket.s3.us-east-1.amazonaws.com/payload",
+            "https://us-std-00001.s3.dualstack.us-east-1.amazonaws.com/payload",
+            "https://attacker.blob.core.windows.net/container/blob",
+            "https://gcs-us-00003.content-storage-download.googleapis.com/obj",
+        ] {
+            assert!(
+                validate_apple_mmcs_url(bad_url, false).is_err(),
+                "sender-supplied third-party cloud URL must be rejected: {bad_url}"
+            );
+            assert!(!is_apple_owned_mmcs_url(bad_url));
+        }
+        assert!(is_apple_owned_mmcs_url("https://p42-content.icloud.com/obj"));
+        assert!(is_apple_owned_mmcs_url("https://cvws.icloud-content.com/obj"));
     }
 }

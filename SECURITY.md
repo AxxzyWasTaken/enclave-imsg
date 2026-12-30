@@ -8,7 +8,7 @@ Security fixes apply to the `main` branch and the latest tagged release.
 
 Do not open a public GitHub issue for security vulnerabilities.
 
-Instead, report vulnerabilities privately via GitHub Security Advisories on `https://github.com/ehmo/imsg/security/advisories/new`. Include:
+Instead, report vulnerabilities privately via GitHub Security Advisories on `https://github.com/AxxzyWasTaken/enclave-imsg/security/advisories/new`. Include:
 
 - A clear description of the issue and affected module
 - Steps or a minimal offline test case to reproduce the problem

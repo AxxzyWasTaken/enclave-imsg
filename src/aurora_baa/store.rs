@@ -14,10 +14,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/aurora-baa-signer";
+
+/// Minimum cooldown between renewal attempts while a cached cert is still unexpired.
+pub const RENEWAL_BASE_COOLDOWN_SECS: u64 = 60;
+
+/// Maximum exponential backoff delay between failed renewal attempts while a cached cert is still unexpired.
+pub const RENEWAL_MAX_BACKOFF_SECS: u64 = 3600;
+
+/// Grace margin before hard expiry below which cached certs are no longer served.
+const HARD_EXPIRY_MARGIN_SECS: u64 = 60;
 
 type MintFn = Box<
     dyn Fn(&dyn SepKeyBackend, &DeviceHardwareInfo, &[u8], &[u8; PUB_LEN], BaaProfile) -> Result<MintedCertChain>
@@ -25,6 +34,7 @@ type MintFn = Box<
         + Sync,
 >;
 type DiscoverFn = Box<dyn Fn(&dyn SepKeyBackend) -> Result<DeviceHardwareInfo> + Send + Sync>;
+type NowFn = Box<dyn Fn() -> u64 + Send + Sync>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedProfile {
@@ -58,9 +68,18 @@ pub struct StoreStatus {
     pub apns_ready: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+struct ProfileRenewalState {
+    in_flight: bool,
+    next_attempt_at: u64,
+    consecutive_failures: u32,
+    last_error: Option<String>,
+}
+
 struct BaaStoreInner {
     hw: Option<DeviceHardwareInfo>,
     profiles: HashMap<BaaProfile, CachedProfile>,
+    renewal: HashMap<BaaProfile, ProfileRenewalState>,
 }
 
 /// Thread-safe persistent SEP BAA certificate & key-handle manager.
@@ -69,7 +88,10 @@ pub struct BaaStore {
     sep: Box<dyn SepKeyBackend>,
     mint_fn: MintFn,
     discover_fn: DiscoverFn,
+    now_fn: NowFn,
+    renewal_base_cooldown_secs: u64,
     inner: Mutex<BaaStoreInner>,
+    cond: Condvar,
 }
 
 impl BaaStore {
@@ -80,10 +102,14 @@ impl BaaStore {
             sep,
             mint_fn: Box::new(mint_baa_cert),
             discover_fn: Box::new(discover_hardware),
+            now_fn: Box::new(now_unix_secs),
+            renewal_base_cooldown_secs: RENEWAL_BASE_COOLDOWN_SECS,
             inner: Mutex::new(BaaStoreInner {
                 hw: None,
                 profiles: HashMap::new(),
+                renewal: HashMap::new(),
             }),
+            cond: Condvar::new(),
         }
     }
 
@@ -99,10 +125,39 @@ impl BaaStore {
             sep,
             mint_fn,
             discover_fn,
+            now_fn: Box::new(now_unix_secs),
+            renewal_base_cooldown_secs: RENEWAL_BASE_COOLDOWN_SECS,
             inner: Mutex::new(BaaStoreInner {
                 hw: None,
                 profiles: HashMap::new(),
+                renewal: HashMap::new(),
             }),
+            cond: Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hooks_and_clock(
+        state_dir: PathBuf,
+        sep: Box<dyn SepKeyBackend>,
+        discover_fn: DiscoverFn,
+        mint_fn: MintFn,
+        now_fn: NowFn,
+        renewal_base_cooldown_secs: u64,
+    ) -> Self {
+        Self {
+            state_dir,
+            sep,
+            mint_fn,
+            discover_fn,
+            now_fn,
+            renewal_base_cooldown_secs,
+            inner: Mutex::new(BaaStoreInner {
+                hw: None,
+                profiles: HashMap::new(),
+                renewal: HashMap::new(),
+            }),
+            cond: Condvar::new(),
         }
     }
 
@@ -111,13 +166,10 @@ impl BaaStore {
     }
 
     /// Return `(BaaCertChain, not_after_unix)` for `profile`, auto-minting on
-    /// first use and auto-renewing inside the profile's renewal window.
+    /// first use and auto-renewing inside the profile's renewal window with
+    /// singleflight coalescing and cooldown/exponential backoff.
     pub fn certs(&self, profile: BaaProfile) -> Result<(BaaCertChain, u64)> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| IMessageError::Storage("BaaStore mutex poisoned".into()))?;
-        let entry = self.ensure_profile_locked(&mut guard, profile, now_unix_secs())?;
+        let entry = self.ensure_profile(profile)?;
         Ok((
             BaaCertChain {
                 leaf_der: entry.leaf_der,
@@ -130,16 +182,9 @@ impl BaaStore {
     /// Sign raw `payload` bytes (`SHA-256(payload)` -> `/dev/sep-key IOC_SIGN`)
     /// using the SEP ref-key backing `profile`, returning ASN.1 DER `(r, s)`.
     pub fn sign(&self, profile: BaaProfile, payload: &[u8]) -> Result<Vec<u8>> {
-        let handle = {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| IMessageError::Storage("BaaStore mutex poisoned".into()))?;
-            let entry = self.ensure_profile_locked(&mut guard, profile, now_unix_secs())?;
-            entry.handle
-        };
+        let entry = self.ensure_profile(profile)?;
         let digest: [u8; 32] = Sha256::digest(payload).into();
-        self.sep.sign(&handle, &digest)
+        self.sep.sign(&entry.handle, &digest)
     }
 
     /// Return non-identifying hardware metadata and current profile readiness
@@ -150,7 +195,7 @@ impl BaaStore {
             .lock()
             .map_err(|_| IMessageError::Storage("BaaStore mutex poisoned".into()))?;
         let hw = self.ensure_hw_locked(&mut guard)?.clone();
-        let now = now_unix_secs();
+        let now = (self.now_fn)();
         let ids_ready = self.is_profile_ready_locked(&mut guard, BaaProfile::Ids, now);
         let apns_ready = self.is_profile_ready_locked(&mut guard, BaaProfile::Apns, now);
         Ok(StoreStatus {
@@ -191,37 +236,175 @@ impl BaaStore {
         false
     }
 
-    fn ensure_profile_locked(
-        &self,
-        guard: &mut BaaStoreInner,
-        profile: BaaProfile,
-        now: u64,
-    ) -> Result<CachedProfile> {
-        if let Some(cached) = guard.profiles.get(&profile) {
-            if !needs_renewal(cached.not_after, profile, now) {
-                return Ok(cached.clone());
-            }
-        } else if let Ok(Some(loaded)) = self.load_profile_from_disk(profile) {
-            if !needs_renewal(loaded.not_after, profile, now) {
-                guard.profiles.insert(profile, loaded.clone());
-                return Ok(loaded);
+    fn ensure_profile(&self, profile: BaaProfile) -> Result<CachedProfile> {
+        struct InFlightGuard<'a> {
+            store: &'a BaaStore,
+            profile: BaaProfile,
+            armed: bool,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Ok(mut guard) = self.store.inner.lock() {
+                        if let Some(st) = guard.renewal.get_mut(&self.profile) {
+                            st.in_flight = false;
+                        }
+                    }
+                    self.store.cond.notify_all();
+                }
             }
         }
 
-        // Mint fresh SEP ref-key + BAA chain.
-        let hw = self.ensure_hw_locked(guard)?.clone();
-        let (handle, rk_pub) = self.sep.create()?;
-        let minted = (self.mint_fn)(self.sep.as_ref(), &hw, &handle, &rk_pub, profile)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| IMessageError::Storage("BaaStore mutex poisoned".into()))?;
 
-        let cached = CachedProfile {
-            handle: handle.clone(),
-            leaf_der: minted.leaf_der.clone(),
-            intermediate_der: minted.intermediate_der.clone(),
-            not_after: minted.not_after,
+        let (hw, fallback_valid) = loop {
+            let now = (self.now_fn)();
+            if !guard.profiles.contains_key(&profile) {
+                if let Ok(Some(loaded)) = self.load_profile_from_disk(profile) {
+                    guard.profiles.insert(profile, loaded);
+                }
+            }
+
+            let cached = guard.profiles.get(&profile).cloned();
+            if let Some(ref c) = cached {
+                if !needs_renewal(c.not_after, profile, now) {
+                    return Ok(c.clone());
+                }
+            }
+
+            let still_valid = cached
+                .as_ref()
+                .filter(|c| now.saturating_add(HARD_EXPIRY_MARGIN_SECS) < c.not_after)
+                .cloned();
+
+            let rstate = guard.renewal.entry(profile).or_default();
+
+            // Inside renewal window while current cert is still valid:
+            // never storm-mint on every RPC — serve the valid cert during cooldown or
+            // while another thread is already performing renewal.
+            if let Some(ref valid_cert) = still_valid {
+                if rstate.in_flight || now < rstate.next_attempt_at {
+                    return Ok(valid_cert.clone());
+                }
+            } else {
+                // No valid cert yet (cold start or hard-expired): coalesce concurrent
+                // callers onto the single in-flight mint.
+                if rstate.in_flight {
+                    guard = self
+                        .cond
+                        .wait(guard)
+                        .map_err(|_| IMessageError::Storage("BaaStore mutex poisoned".into()))?;
+                    continue;
+                }
+                if now < rstate.next_attempt_at {
+                    if let Some(ref prev_err) = rstate.last_error {
+                        return Err(IMessageError::Ids(format!(
+                            "BAA mint in backoff after failure: {prev_err}"
+                        )));
+                    }
+                }
+            }
+
+            rstate.in_flight = true;
+            let hw = match self.ensure_hw_locked(&mut guard) {
+                Ok(h) => h.clone(),
+                Err(e) => {
+                    if let Some(st) = guard.renewal.get_mut(&profile) {
+                        st.in_flight = false;
+                    }
+                    self.cond.notify_all();
+                    return Err(e);
+                }
+            };
+            break (hw, still_valid);
         };
-        self.save_profile_to_disk(profile, &handle, &rk_pub, &minted, now)?;
-        guard.profiles.insert(profile, cached.clone());
-        Ok(cached)
+
+        // Release mutex during slow SEP keygen + Humbug network I/O.
+        drop(guard);
+        let mut in_flight_guard = InFlightGuard {
+            store: self,
+            profile,
+            armed: true,
+        };
+
+        let mint_res = (|| -> Result<(Vec<u8>, [u8; PUB_LEN], MintedCertChain)> {
+            let (handle, rk_pub) = self.sep.create()?;
+            let minted = (self.mint_fn)(self.sep.as_ref(), &hw, &handle, &rk_pub, profile)?;
+            Ok((handle, rk_pub, minted))
+        })();
+
+        let now_after = (self.now_fn)();
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| IMessageError::Storage("BaaStore mutex poisoned".into()))?;
+        in_flight_guard.armed = false;
+
+        match mint_res {
+            Ok((handle, rk_pub, minted)) => {
+                let save_res =
+                    self.save_profile_to_disk(profile, &handle, &rk_pub, &minted, now_after);
+                let rstate = guard.renewal.entry(profile).or_default();
+                rstate.in_flight = false;
+                if let Err(e) = save_res {
+                    rstate.consecutive_failures = rstate.consecutive_failures.saturating_add(1);
+                    let delay = renewal_backoff_secs(
+                        self.renewal_base_cooldown_secs,
+                        rstate.consecutive_failures,
+                    );
+                    rstate.next_attempt_at = now_after.saturating_add(delay);
+                    rstate.last_error = Some(e.to_string());
+                    self.cond.notify_all();
+                    if let Some(valid_cert) = fallback_valid {
+                        log::warn!(
+                            "BAA profile {} persistence failed during renewal ({e}); continuing with still-valid cert (backoff {delay}s)",
+                            profile.as_str()
+                        );
+                        return Ok(valid_cert);
+                    }
+                    return Err(e);
+                }
+
+                let cached = CachedProfile {
+                    handle,
+                    leaf_der: minted.leaf_der,
+                    intermediate_der: minted.intermediate_der,
+                    not_after: minted.not_after,
+                };
+                rstate.consecutive_failures = 0;
+                rstate.last_error = None;
+                // Cooldown even on success prevents re-mint storms if a newly minted cert
+                // already falls inside the renewal window.
+                rstate.next_attempt_at = now_after.saturating_add(self.renewal_base_cooldown_secs);
+                guard.profiles.insert(profile, cached.clone());
+                self.cond.notify_all();
+                Ok(cached)
+            }
+            Err(err) => {
+                let rstate = guard.renewal.entry(profile).or_default();
+                rstate.in_flight = false;
+                rstate.consecutive_failures = rstate.consecutive_failures.saturating_add(1);
+                let delay = renewal_backoff_secs(
+                    self.renewal_base_cooldown_secs,
+                    rstate.consecutive_failures,
+                );
+                rstate.next_attempt_at = now_after.saturating_add(delay);
+                rstate.last_error = Some(err.to_string());
+                self.cond.notify_all();
+                if let Some(valid_cert) = fallback_valid {
+                    log::warn!(
+                        "BAA profile {} renewal failed ({err}); continuing with still-valid cert (backoff {delay}s)",
+                        profile.as_str()
+                    );
+                    Ok(valid_cert)
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     fn load_profile_from_disk(&self, profile: BaaProfile) -> Result<Option<CachedProfile>> {
@@ -322,6 +505,14 @@ impl BaaStore {
             .map_err(|e| IMessageError::Storage(format!("encode BAA state JSON: {e}")))?;
         write_atomic_0600(&path, body.as_bytes())
     }
+}
+
+fn renewal_backoff_secs(base_cooldown_secs: u64, consecutive_failures: u32) -> u64 {
+    let shift = consecutive_failures.saturating_sub(1).min(10);
+    let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+    base_cooldown_secs
+        .saturating_mul(factor)
+        .min(RENEWAL_MAX_BACKOFF_SECS)
 }
 
 fn needs_renewal(not_after: u64, profile: BaaProfile, now: u64) -> bool {
@@ -634,17 +825,156 @@ mod tests {
             assert_eq!(fmode, 0o600);
         }
 
-        // Near-expiry (< 14 days for IDS) triggers renewal
+        // Near-expiry (< 14 days for IDS) must NOT storm-remint on consecutive RPCs
+        // within cooldown, and DOES renew once cooldown elapses.
         let mints2 = Arc::new(AtomicUsize::new(0));
-        let expiring = make_mock_store(
+        let fake_now = Arc::new(std::sync::atomic::AtomicU64::new(now_unix_secs()));
+        let clock_for_store = Arc::clone(&fake_now);
+        let clock_for_mint = Arc::clone(&fake_now);
+        let mints2_hook = Arc::clone(&mints2);
+        let discover2: DiscoverFn = Box::new(|_| {
+            Ok(DeviceHardwareInfo {
+                chip_id: 0x8103,
+                ecid: 0x0011_2233_4455_6677,
+                board_id: 0x24,
+                aon_security: 0x0800_002F,
+                serial_number: "TESTSERIAL99".into(),
+                model: "Synthetic Apple Silicon".into(),
+                compatible: vec!["apple,synthetic".into()],
+            })
+        });
+        let mint2: MintFn = Box::new(move |_sep, _hw, _handle, rk_pub, _profile| {
+            mints2_hook.fetch_add(1, Ordering::SeqCst);
+            let now = clock_for_mint.load(Ordering::SeqCst);
+            let leaf = build_mock_p256_cert(rk_pub);
+            let mut interm_pub = [0x22u8; 65];
+            interm_pub[0] = 0x04;
+            let interm = build_mock_p256_cert(&interm_pub);
+            Ok(MintedCertChain {
+                leaf_der: leaf,
+                intermediate_der: interm,
+                not_before: now.saturating_sub(60),
+                not_after: now + 5 * 86_400, // < 14 days renewal window
+            })
+        });
+        let expiring = BaaStore::with_hooks_and_clock(
             dir.join("exp"),
-            Arc::clone(&mints2),
-            5 * 86_400, // < 14 days
+            Box::new(MockSepBackend::new()),
+            discover2,
+            mint2,
+            Box::new(move || clock_for_store.load(Ordering::SeqCst)),
+            60,
         );
         let _ = expiring.certs(BaaProfile::Ids).unwrap();
         assert_eq!(mints2.load(Ordering::SeqCst), 1);
+        // Immediate second RPC within cooldown reuses the still-valid cert (no storm).
+        let _ = expiring.certs(BaaProfile::Ids).unwrap();
+        assert_eq!(mints2.load(Ordering::SeqCst), 1);
+        // Once cooldown expires, next RPC renews cleanly.
+        fake_now.fetch_add(61, Ordering::SeqCst);
         let _ = expiring.certs(BaaProfile::Ids).unwrap();
         assert_eq!(mints2.load(Ordering::SeqCst), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn singleflight_coalesces_concurrent_mints_and_backs_off_on_renewal_failure() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        let mut suffix = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut suffix);
+        let dir = std::env::temp_dir().join(format!("aurora-baa-sf-{}", hex::encode(suffix)));
+
+        let mints = Arc::new(AtomicUsize::new(0));
+        let fail_mint = Arc::new(AtomicBool::new(false));
+        let fake_now = Arc::new(AtomicU64::new(now_unix_secs()));
+
+        let discover: DiscoverFn = Box::new(|_| {
+            Ok(DeviceHardwareInfo {
+                chip_id: 0x8103,
+                ecid: 0x0011_2233_4455_6677,
+                board_id: 0x24,
+                aon_security: 0x0800_002F,
+                serial_number: "TESTSERIAL99".into(),
+                model: "Synthetic Apple Silicon".into(),
+                compatible: vec!["apple,synthetic".into()],
+            })
+        });
+        let mints_hook = Arc::clone(&mints);
+        let fail_hook = Arc::clone(&fail_mint);
+        let now_for_mint = Arc::clone(&fake_now);
+        let mint: MintFn = Box::new(move |_sep, _hw, _handle, rk_pub, _profile| {
+            mints_hook.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            if fail_hook.load(Ordering::SeqCst) {
+                return Err(IMessageError::Network("simulated Humbug 503".into()));
+            }
+            let now = now_for_mint.load(Ordering::SeqCst);
+            let leaf = build_mock_p256_cert(rk_pub);
+            let mut interm_pub = [0x22u8; 65];
+            interm_pub[0] = 0x04;
+            let interm = build_mock_p256_cert(&interm_pub);
+            Ok(MintedCertChain {
+                leaf_der: leaf,
+                intermediate_der: interm,
+                not_before: now.saturating_sub(60),
+                not_after: now + 5 * 86_400, // valid 5 days, inside 14-day IDS renewal window
+            })
+        });
+
+        let now_for_store = Arc::clone(&fake_now);
+        let store = Arc::new(BaaStore::with_hooks_and_clock(
+            dir.clone(),
+            Box::new(MockSepBackend::new()),
+            discover,
+            mint,
+            Box::new(move || now_for_store.load(Ordering::SeqCst)),
+            60,
+        ));
+
+        // 1. 8 concurrent cold-start callers MUST coalesce into exactly 1 mint.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&store);
+            handles.push(std::thread::spawn(move || s.certs(BaaProfile::Ids).unwrap()));
+        }
+        let first_chain = handles.remove(0).join().unwrap().0;
+        for h in handles {
+            assert_eq!(h.join().unwrap().0, first_chain);
+        }
+        assert_eq!(mints.load(Ordering::SeqCst), 1);
+
+        // 2. Advance past initial cooldown, simulate Humbug failure:
+        //    store MUST return the still-valid cert AND apply exponential backoff (60s -> 120s).
+        fail_mint.store(true, Ordering::SeqCst);
+        fake_now.fetch_add(61, Ordering::SeqCst);
+        let (fallback1, _) = store.certs(BaaProfile::Ids).unwrap();
+        assert_eq!(fallback1, first_chain);
+        assert_eq!(mints.load(Ordering::SeqCst), 2);
+
+        // Repeated calls during 60s backoff must NOT re-mint.
+        for _ in 0..5 {
+            assert_eq!(store.certs(BaaProfile::Ids).unwrap().0, first_chain);
+        }
+        assert_eq!(mints.load(Ordering::SeqCst), 2);
+
+        // After 61s, second failure triggers 120s backoff.
+        fake_now.fetch_add(61, Ordering::SeqCst);
+        assert_eq!(store.certs(BaaProfile::Ids).unwrap().0, first_chain);
+        assert_eq!(mints.load(Ordering::SeqCst), 3);
+
+        // At +100s (< 120s backoff), still no re-mint!
+        fake_now.fetch_add(100, Ordering::SeqCst);
+        assert_eq!(store.certs(BaaProfile::Ids).unwrap().0, first_chain);
+        assert_eq!(mints.load(Ordering::SeqCst), 3);
+
+        // After remaining 25s (>= 120s) with Humbug healthy again, renewal succeeds.
+        fail_mint.store(false, Ordering::SeqCst);
+        fake_now.fetch_add(25, Ordering::SeqCst);
+        let (renewed, _) = store.certs(BaaProfile::Ids).unwrap();
+        assert_ne!(renewed, first_chain);
+        assert_eq!(mints.load(Ordering::SeqCst), 4);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

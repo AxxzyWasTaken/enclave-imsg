@@ -326,6 +326,7 @@ pub fn parse_group_op(bytes: &[u8]) -> Result<GroupOp> {
             .map(|a| {
                 a.iter()
                     .filter_map(plist::Value::as_string)
+                    .take(crate::messages::MAX_MESSAGE_PARTICIPANTS)
                     .map(str::to_owned)
                     .collect()
             })
@@ -581,6 +582,7 @@ pub(crate) fn parse_reaction_dict(d: &plist::Dictionary) -> Result<ReactionPaylo
         .map(|a| {
             a.iter()
                 .filter_map(plist::Value::as_string)
+                .take(crate::messages::MAX_MESSAGE_PARTICIPANTS)
                 .map(str::to_owned)
                 .collect()
         })
@@ -685,6 +687,7 @@ pub(crate) fn parse_typing_dict(d: &plist::Dictionary) -> Result<TypingPayload> 
         .map(|a| {
             a.iter()
                 .filter_map(plist::Value::as_string)
+                .take(crate::messages::MAX_MESSAGE_PARTICIPANTS)
                 .map(str::to_owned)
                 .collect()
         })
@@ -1513,6 +1516,7 @@ pub(crate) fn parse_balloon_dict(d: &plist::Dictionary) -> Result<BalloonPayload
         .map(|a| {
             a.iter()
                 .filter_map(plist::Value::as_string)
+                .take(crate::messages::MAX_MESSAGE_PARTICIPANTS)
                 .map(str::to_owned)
                 .collect()
         })
