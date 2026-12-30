@@ -125,6 +125,21 @@ pub const MEDIA_AAC: MediaTypeInfo = MediaTypeInfo {
     mime_type: "audio/aac",
     uti: "public.aac-audio",
 };
+pub const MEDIA_AMR: MediaTypeInfo = MediaTypeInfo {
+    extension: "amr",
+    mime_type: "audio/amr",
+    uti: "org.3gpp.adaptive-multi-rate-audio",
+};
+pub const MEDIA_OGG: MediaTypeInfo = MediaTypeInfo {
+    extension: "ogg",
+    mime_type: "audio/ogg",
+    uti: "org.xiph.ogg",
+};
+pub const MEDIA_OPUS: MediaTypeInfo = MediaTypeInfo {
+    extension: "opus",
+    mime_type: "audio/opus",
+    uti: "org.xiph.opus",
+};
 pub const MEDIA_PDF: MediaTypeInfo = MediaTypeInfo {
     extension: "pdf",
     mime_type: "application/pdf",
@@ -141,9 +156,9 @@ pub const MEDIA_TEXT: MediaTypeInfo = MediaTypeInfo {
     uti: "public.plain-text",
 };
 
-/// Detect media content type from raw magic bytes (HEIC/HEIF, JPEG, PNG, GIF,
-/// WebP, MP4, MOV, CAF, M4A, WAV, PDF). Panic-free on arbitrarily short or
-/// malformed buffers.
+/// Detect media content type from raw magic bytes (HEIC/HEIF, AVIF, JPEG, PNG,
+/// GIF, WebP, MP4, MOV, CAF, M4A, WAV, AMR/AMR-WB, Ogg/Opus, PDF). Panic-free
+/// on arbitrarily short or malformed buffers.
 pub fn detect_media_type_from_bytes(data: &[u8]) -> Option<MediaTypeInfo> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(MEDIA_PNG);
@@ -164,6 +179,24 @@ pub fn detect_media_type_from_bytes(data: &[u8]) -> Option<MediaTypeInfo> {
     }
     if data.len() >= 6 && &data[0..4] == b"caff" {
         return Some(MEDIA_CAF);
+    }
+    if data.starts_with(b"#!AMR\n") || data.starts_with(b"#!AMR-WB\n") {
+        return Some(MEDIA_AMR);
+    }
+    if data.starts_with(b"OggS") {
+        // RFC 7845 §5.1: Ogg Opus BOS page carries `OpusHead` immediately after
+        // the 27-byte Ogg page header and `page_segments` lacing table.
+        if data.len() >= 27 {
+            let page_segments = data[26] as usize;
+            let payload_off = 27 + page_segments;
+            if data
+                .get(payload_off..payload_off + 8)
+                .is_some_and(|sig| sig == b"OpusHead")
+            {
+                return Some(MEDIA_OPUS);
+            }
+        }
+        return Some(MEDIA_OGG);
     }
     if data.starts_with(b"%PDF-") {
         return Some(MEDIA_PDF);
@@ -241,6 +274,9 @@ pub fn media_type_for_extension(ext_or_filename: &str) -> Option<MediaTypeInfo> 
         "mp3" => Some(MEDIA_MP3),
         "wav" => Some(MEDIA_WAV),
         "aac" => Some(MEDIA_AAC),
+        "amr" | "awb" => Some(MEDIA_AMR),
+        "ogg" | "oga" => Some(MEDIA_OGG),
+        "opus" => Some(MEDIA_OPUS),
         "pdf" => Some(MEDIA_PDF),
         "vcf" => Some(MEDIA_VCARD),
         "txt" => Some(MEDIA_TEXT),
@@ -268,6 +304,9 @@ pub fn media_type_for_mime(mime: &str) -> Option<MediaTypeInfo> {
         "audio/mpeg" | "audio/mp3" => Some(MEDIA_MP3),
         "audio/wav" | "audio/x-wav" | "audio/wave" => Some(MEDIA_WAV),
         "audio/aac" => Some(MEDIA_AAC),
+        "audio/amr" | "audio/amr-wb" => Some(MEDIA_AMR),
+        "audio/ogg" | "application/ogg" => Some(MEDIA_OGG),
+        "audio/opus" => Some(MEDIA_OPUS),
         "application/pdf" => Some(MEDIA_PDF),
         "text/vcard" | "text/x-vcard" => Some(MEDIA_VCARD),
         "text/plain" => Some(MEDIA_TEXT),
@@ -291,6 +330,11 @@ pub fn media_type_for_uti(uti: &str) -> Option<MediaTypeInfo> {
         "public.mp3" => Some(MEDIA_MP3),
         "com.microsoft.waveform-audio" => Some(MEDIA_WAV),
         "public.aac-audio" => Some(MEDIA_AAC),
+        "org.3gpp.adaptive-multi-rate-audio" | "org.3gpp.adaptive-multi-rate-wideband-audio" => {
+            Some(MEDIA_AMR)
+        }
+        "org.xiph.ogg" | "org.xiph.ogg-audio" => Some(MEDIA_OGG),
+        "org.xiph.opus" => Some(MEDIA_OPUS),
         "com.adobe.pdf" => Some(MEDIA_PDF),
         "public.vcard" => Some(MEDIA_VCARD),
         "public.plain-text" | "public.utf8-plain-text" => Some(MEDIA_TEXT),
@@ -301,7 +345,8 @@ pub fn media_type_for_uti(uti: &str) -> Option<MediaTypeInfo> {
 /// Resolve canonical [`MediaTypeInfo`] from any combination of raw payload bytes,
 /// filename/extension, MIME type, and Apple UTI. Prefers magic bytes when present
 /// while honoring `.m4a` / `audio/mp4` hints for ISO-BMFF voice notes whose `ftyp`
-/// uses generic `isom`/`mp42` brands.
+/// uses generic `isom`/`mp42` brands and `.opus` / `audio/opus` hints for Ogg
+/// containers.
 pub fn resolve_media_type(
     data: Option<&[u8]>,
     filename: Option<&str>,
@@ -318,6 +363,10 @@ pub fn resolve_media_type(
             // Audio-only M4A voice notes often carry generic `isom`/`mp42` brands.
             if detected == MEDIA_MP4 && hint == Some(MEDIA_M4A) {
                 return Some(MEDIA_M4A);
+            }
+            // Opus audio travels inside an Ogg (`OggS`) container.
+            if detected == MEDIA_OGG && hint == Some(MEDIA_OPUS) {
+                return Some(MEDIA_OPUS);
             }
             return Some(detected);
         }
@@ -2625,5 +2674,91 @@ mod tests {
         }
         assert!(is_apple_owned_mmcs_url("https://p42-content.icloud.com/obj"));
         assert!(is_apple_owned_mmcs_url("https://cvws.icloud-content.com/obj"));
+    }
+
+    #[test]
+    fn voice_media_types_amr_ogg_and_opus_detection_and_resolution() {
+        // AMR-NB & AMR-WB magic bytes
+        let amr_nb = b"#!AMR\n\x3c\x00\x01\x02";
+        let amr_wb = b"#!AMR-WB\n\x44\x00\x01\x02";
+        assert_eq!(detect_media_type_from_bytes(amr_nb), Some(MEDIA_AMR));
+        assert_eq!(detect_media_type_from_bytes(amr_wb), Some(MEDIA_AMR));
+        // Truncated AMR prefix without trailing newline must not match
+        assert_eq!(detect_media_type_from_bytes(b"#!AMR"), None);
+        assert_eq!(detect_media_type_from_bytes(b"#!AMR-WB"), None);
+
+        // Generic Ogg (`OggS`) vs Ogg Opus (`OggS` + 27-byte header + 1 lacing byte + `OpusHead`)
+        let ogg_short = b"OggS\x00\x02\x00\x00";
+        let mut ogg_vorbis = vec![0u8; 28];
+        ogg_vorbis[..4].copy_from_slice(b"OggS");
+        ogg_vorbis[26] = 1; // 1 page segment
+        ogg_vorbis[27] = 30; // lacing value
+        ogg_vorbis.extend_from_slice(b"\x01vorbis\x00\x00");
+
+        let mut ogg_opus = vec![0u8; 28];
+        ogg_opus[..4].copy_from_slice(b"OggS");
+        ogg_opus[26] = 1; // 1 page segment
+        ogg_opus[27] = 19; // OpusHead length
+        ogg_opus.extend_from_slice(b"OpusHead\x01\x01\x38\x01\x80\xbb\x00\x00");
+
+        // Truncated Ogg claiming 255 segments must remain panic-free and return MEDIA_OGG
+        let mut ogg_trunc_segs = vec![0u8; 27];
+        ogg_trunc_segs[..4].copy_from_slice(b"OggS");
+        ogg_trunc_segs[26] = 255;
+
+        assert_eq!(detect_media_type_from_bytes(ogg_short), Some(MEDIA_OGG));
+        assert_eq!(detect_media_type_from_bytes(&ogg_vorbis), Some(MEDIA_OGG));
+        assert_eq!(detect_media_type_from_bytes(&ogg_opus), Some(MEDIA_OPUS));
+        assert_eq!(detect_media_type_from_bytes(&ogg_trunc_segs), Some(MEDIA_OGG));
+
+        // Extension, MIME, and UTI resolution
+        assert_eq!(media_type_for_extension("voice.amr"), Some(MEDIA_AMR));
+        assert_eq!(media_type_for_extension("dir/CLIP.AWB"), Some(MEDIA_AMR));
+        assert_eq!(media_type_for_extension("note.ogg"), Some(MEDIA_OGG));
+        assert_eq!(media_type_for_extension("note.oga"), Some(MEDIA_OGG));
+        assert_eq!(media_type_for_extension("voice.OPUS"), Some(MEDIA_OPUS));
+
+        assert_eq!(media_type_for_mime("audio/amr"), Some(MEDIA_AMR));
+        assert_eq!(media_type_for_mime("audio/amr-wb"), Some(MEDIA_AMR));
+        assert_eq!(media_type_for_mime("audio/ogg; codecs=vorbis"), Some(MEDIA_OGG));
+        assert_eq!(media_type_for_mime("application/ogg"), Some(MEDIA_OGG));
+        assert_eq!(media_type_for_mime("audio/opus"), Some(MEDIA_OPUS));
+
+        assert_eq!(
+            media_type_for_uti("org.3gpp.adaptive-multi-rate-audio"),
+            Some(MEDIA_AMR)
+        );
+        assert_eq!(
+            media_type_for_uti("org.3gpp.adaptive-multi-rate-wideband-audio"),
+            Some(MEDIA_AMR)
+        );
+        assert_eq!(media_type_for_uti("org.xiph.ogg"), Some(MEDIA_OGG));
+        assert_eq!(media_type_for_uti("org.xiph.opus"), Some(MEDIA_OPUS));
+
+        // resolve_media_type honors .opus / audio/opus / org.xiph.opus hints on OggS containers
+        assert_eq!(
+            resolve_media_type(Some(ogg_short), Some("voice.opus"), None, None),
+            Some(MEDIA_OPUS)
+        );
+        assert_eq!(
+            resolve_media_type(Some(ogg_short), None, Some("audio/opus"), None),
+            Some(MEDIA_OPUS)
+        );
+        assert_eq!(
+            resolve_media_type(Some(ogg_short), None, None, Some("org.xiph.opus")),
+            Some(MEDIA_OPUS)
+        );
+        assert_eq!(
+            resolve_media_type(Some(ogg_short), Some("voice.ogg"), Some("audio/ogg"), None),
+            Some(MEDIA_OGG)
+        );
+        assert_eq!(
+            resolve_media_type(Some(amr_wb), Some("fallback.bin"), None, None),
+            Some(MEDIA_AMR)
+        );
+        assert_eq!(
+            resolve_media_type(None, None, Some("audio/amr"), None),
+            Some(MEDIA_AMR)
+        );
     }
 }

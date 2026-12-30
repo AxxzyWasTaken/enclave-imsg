@@ -229,6 +229,7 @@ pub struct ParsedMessageV3 {
     pub timestamp: Option<u64>,
     pub date_delivered: Option<u64>,
     pub date_read: Option<u64>,
+    pub date_played: Option<u64>,
     pub flags: Option<u64>,
     pub reply_to_guid: Option<String>,
     pub balloon_bundle_id: Option<String>,
@@ -379,6 +380,7 @@ pub fn decode_message_v3_record(
                     }
                 }
                 (9, WireValue::Varint(v)) if v > 0 => out.date_delivered = Some(v),
+                (11, WireValue::Varint(v)) if v > 0 => out.date_played = Some(v),
                 (13, WireValue::Varint(v)) if v > 0 => out.date_read = Some(v),
                 (15, WireValue::Varint(v)) if v > 0 => {
                     out.associated_message_type = u32::try_from(v).ok();

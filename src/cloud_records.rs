@@ -51,6 +51,12 @@ pub const CLOUD_ENRICHMENT_VERSION: u32 = 3;
 const APPLE_EPOCH_OFFSET_SECS: u64 = 978_307_200;
 /// Maximum balloon payload size persisted per message in `store.json` (128 KiB).
 const MAX_STORED_BALLOON_BYTES: usize = 128 * 1024;
+/// `MessageEncryptedV3` `flags` bit indicating an outgoing (`is_from_me`) message.
+const CLOUD_FLAG_IS_FROM_ME: u64 = 0x04;
+/// `MessageEncryptedV3` `flags` bit indicating a voice / audio message (`is_audio_message`).
+const CLOUD_FLAG_IS_AUDIO_MESSAGE: u64 = 0x0020_0000;
+/// `MessageEncryptedV3` `flags` bit indicating that an audio message has been played (`is_played`).
+const CLOUD_FLAG_IS_PLAYED: u64 = 0x0040_0000;
 
 /// An unencrypted CloudKit record field value preserved alongside decrypted
 /// PCS fields.
@@ -785,6 +791,59 @@ fn unproto_time(data: &[u8]) -> Option<u64> {
     unproto_varint(data)
 }
 
+fn unproto_nonzero_time(data: &[u8]) -> Option<u64> {
+    unproto_time(data)
+        .or_else(|| {
+            std::str::from_utf8(data)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        })
+        .filter(|&v| v > 0)
+}
+
+fn is_audio_media_type(info: crate::mmcs::MediaTypeInfo) -> bool {
+    matches!(
+        info,
+        crate::mmcs::MEDIA_CAF
+            | crate::mmcs::MEDIA_M4A
+            | crate::mmcs::MEDIA_MP3
+            | crate::mmcs::MEDIA_WAV
+            | crate::mmcs::MEDIA_AAC
+            | crate::mmcs::MEDIA_AMR
+            | crate::mmcs::MEDIA_OGG
+            | crate::mmcs::MEDIA_OPUS
+    )
+}
+
+fn attachment_is_audio(att: &StoredAttachment) -> bool {
+    if let Some(mime) = att.mime_type.as_deref() {
+        let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if base.starts_with("audio/") {
+            return true;
+        }
+        if crate::mmcs::media_type_for_mime(mime).is_some_and(is_audio_media_type) {
+            return true;
+        }
+    }
+    if let Some(uti) = att.uti.as_deref() {
+        let lower = uti.trim().to_ascii_lowercase();
+        if lower == "public.audio" {
+            return true;
+        }
+        if crate::mmcs::media_type_for_uti(uti).is_some_and(is_audio_media_type) {
+            return true;
+        }
+    }
+    if att.mime_type.is_none() && att.uti.is_none() {
+        if let Some(fname) = att.filename.as_deref() {
+            if crate::mmcs::media_type_for_extension(fname).is_some_and(is_audio_media_type) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn combined_record_fields(rec: &DecryptedRecord) -> Vec<(String, Vec<u8>)> {
     let mut all = rec.fields.clone();
     for (k, v) in &rec.unencrypted_fields {
@@ -982,6 +1041,7 @@ pub fn project_message_record_into_store(
     let mut time_ns: Option<u64> = None;
     let mut date_delivered_ns: Option<u64> = None;
     let mut date_read_ns: Option<u64> = None;
+    let mut date_played_ns: Option<u64> = None;
     let mut reply_to_guid: Option<String> = None;
     let mut flags: Option<u64> = None;
     let mut attachments: Vec<StoredAttachment> = Vec::new();
@@ -1020,6 +1080,11 @@ pub fn project_message_record_into_store(
             "time" => {
                 if let Some(t) = unproto_time(pt) {
                     time_ns = Some(t);
+                }
+            }
+            "datePlayed" | "date_played" | "timePlayed" | "time_played" => {
+                if date_played_ns.is_none() {
+                    date_played_ns = unproto_nonzero_time(pt);
                 }
             }
             "attachments" | "attachmentGuids" | "cm" => {
@@ -1115,6 +1180,9 @@ pub fn project_message_record_into_store(
         if date_read_ns.is_none() {
             date_read_ns = parsed.date_read;
         }
+        if date_played_ns.is_none() {
+            date_played_ns = parsed.date_played;
+        }
         balloon_bundle_id = parsed.balloon_bundle_id;
         balloon_payload = parsed.balloon_payload;
         assoc_type = parsed.associated_message_type;
@@ -1136,6 +1204,34 @@ pub fn project_message_record_into_store(
                     });
                 }
             }
+        }
+    }
+
+    for (fname, val) in &rec.unencrypted_fields {
+        match fname.as_str() {
+            "datePlayed" | "date_played" | "timePlayed" | "time_played" => {
+                if date_played_ns.is_none() {
+                    match val {
+                        UnencryptedFieldValue::Int64(v) if *v > 0 => {
+                            date_played_ns = Some(*v as u64);
+                        }
+                        UnencryptedFieldValue::Double(d) if d.is_finite() && *d > 0.0 => {
+                            date_played_ns = Some(*d as u64);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "flags" => {
+                if flags.is_none() {
+                    if let UnencryptedFieldValue::Int64(v) = val {
+                        if let Ok(u) = u64::try_from(*v) {
+                            flags = Some(u);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1195,7 +1291,7 @@ pub fn project_message_record_into_store(
     // Apple MessageEncryptedV3 sets bit 0x04 (`is_from_me`) in `flags` and encodes
     // `sender` as empty `[0x32, 0x00]` on outgoing messages while putting our own
     // handle in `dcId`.
-    let is_from_me_flag = flags.is_some_and(|f| (f & 0x04) != 0);
+    let is_from_me_flag = flags.is_some_and(|f| (f & CLOUD_FLAG_IS_FROM_ME) != 0);
     let is_from_me = is_from_me_flag
         || (parsed_sender.is_none() && dc_id_norm.is_some())
         || self_norm
@@ -1289,6 +1385,10 @@ pub fn project_message_record_into_store(
         }
     }
 
+    let is_audio_flag = flags.is_some_and(|f| (f & CLOUD_FLAG_IS_AUDIO_MESSAGE) != 0);
+    let is_audio_message = is_audio_flag || attachments.iter().any(attachment_is_audio);
+    let is_played_flag = flags.is_some_and(|f| (f & CLOUD_FLAG_IS_PLAYED) != 0);
+
     let delivered_by = if is_from_me && date_delivered_ns.is_some() {
         vec![resolved_chat.clone()]
     } else {
@@ -1299,6 +1399,12 @@ pub fn project_message_record_into_store(
     } else {
         Vec::new()
     };
+    let played_by =
+        if is_from_me && (date_played_ns.is_some() || (is_audio_message && is_played_flag)) {
+            vec![resolved_chat.clone()]
+        } else {
+            Vec::new()
+        };
 
     let balloon_payload_b64 = balloon_payload
         .filter(|b| !b.is_empty() && b.len() <= MAX_STORED_BALLOON_BYTES)
@@ -1312,9 +1418,11 @@ pub fn project_message_record_into_store(
         timestamp_ns: normalized_ts,
         is_from_me,
         reply_to_guid,
+        is_audio_message,
         attachments,
         delivered_by,
         read_by,
+        played_by,
         balloon_bundle_id,
         balloon_payload_b64,
         ..Default::default()
@@ -2587,6 +2695,202 @@ mod tests {
         };
         assert!(project_chat_record_into_store(&hex_only_chat, &mut store, &mut chat_aliases).is_none());
         assert!(store.get_conversation("deadbeef0123456789abcdef01234567").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloudkit_voice_message_is_audio_and_played_by_decoding() {
+        let dir = std::env::temp_dir().join(format!(
+            "imsg-cloud-voice-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = LocalStore::open(&dir).unwrap();
+        let aliases = HashMap::new();
+
+        let mk_ck_str = |s: &str| -> Vec<u8> {
+            let mut out = vec![0x32, s.len() as u8];
+            out.extend_from_slice(s.as_bytes());
+            out
+        };
+        let mk_ck_varint = |mut v: u64| -> Vec<u8> {
+            let mut out = vec![0x18];
+            while v >= 0x80 {
+                out.push((v as u8 & 0x7f) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+            out
+        };
+
+        // 1. Outgoing audio message identified purely by `flags` bit (`0x0020_0000`)
+        //    with `date_played` in `msgProto` field 11 (`0x58`).
+        let mut mp_played = Vec::new();
+        mp_played.extend_from_slice(&[0x58, 0x80, 0x01]); // field 11: date_played = 128
+        let rec_flag_audio = DecryptedRecord {
+            record_name: "REC-VOICE-FLAG".into(),
+            record_type: "MessageEncryptedV3".into(),
+            fields: vec![
+                ("msgProto".into(), mp_played),
+                ("chatID".into(), mk_ck_str("iMessage;-;+15551234567")),
+                ("sender".into(), vec![0x32, 0x00]),
+                ("dcId".into(), mk_ck_str("me@example.com")),
+                (
+                    "flags".into(),
+                    mk_ck_varint(0x10b005 | CLOUD_FLAG_IS_AUDIO_MESSAGE),
+                ),
+                ("guid".into(), mk_ck_str("VOICE-FLAG-GUID-1")),
+            ],
+            unencrypted_fields: vec![],
+        };
+        let (msg1, _) = project_message_record_into_store(
+            &rec_flag_audio,
+            &mut store,
+            &aliases,
+            Some("mailto:me@example.com"),
+        )
+        .unwrap();
+        assert!(msg1.is_from_me);
+        assert!(msg1.is_audio_message);
+        assert_eq!(msg1.played_by, vec!["tel:+15551234567"]);
+
+        // 2. Incoming audio message identified by attachment MIME/UTI (`audio/amr` /
+        //    `org.3gpp.adaptive-multi-rate-audio`), without the `flags` audio bit;
+        //    incoming `datePlayed` does NOT populate outgoing `played_by`.
+        let mut cm_amr = plist::Dictionary::new();
+        cm_amr.insert("g".into(), plist::Value::String("ATT-AMR-1".into()));
+        cm_amr.insert("f".into(), plist::Value::String("clip.amr".into()));
+        cm_amr.insert("m".into(), plist::Value::String("audio/amr".into()));
+        cm_amr.insert(
+            "t".into(),
+            plist::Value::String("org.3gpp.adaptive-multi-rate-audio".into()),
+        );
+        let mut cm_amr_bytes = Vec::new();
+        plist::to_writer_binary(&mut cm_amr_bytes, &plist::Value::Dictionary(cm_amr)).unwrap();
+
+        let rec_att_audio = DecryptedRecord {
+            record_name: "REC-VOICE-ATT".into(),
+            record_type: "MessageEncryptedV3".into(),
+            fields: vec![
+                ("chatID".into(), mk_ck_str("iMessage;-;+15551234567")),
+                ("sender".into(), mk_ck_str("+15551234567")),
+                ("flags".into(), mk_ck_varint(0x103001)),
+                ("guid".into(), mk_ck_str("VOICE-ATT-GUID-2")),
+                ("cm".into(), cm_amr_bytes),
+                ("datePlayed".into(), mk_ck_varint(700_000_000)),
+            ],
+            unencrypted_fields: vec![],
+        };
+        let (msg2, _) = project_message_record_into_store(
+            &rec_att_audio,
+            &mut store,
+            &aliases,
+            Some("mailto:me@example.com"),
+        )
+        .unwrap();
+        assert!(!msg2.is_from_me);
+        assert!(msg2.is_audio_message);
+        assert!(msg2.played_by.is_empty());
+
+        // 3. Outgoing audio message identified by UTI only (`org.xiph.opus`),
+        //    with top-level `date_played` unencrypted `Int64`.
+        let mut cm_opus = plist::Dictionary::new();
+        cm_opus.insert("g".into(), plist::Value::String("ATT-OPUS-1".into()));
+        cm_opus.insert("t".into(), plist::Value::String("org.xiph.opus".into()));
+        let mut cm_opus_bytes = Vec::new();
+        plist::to_writer_binary(&mut cm_opus_bytes, &plist::Value::Dictionary(cm_opus)).unwrap();
+
+        let rec_opus_played = DecryptedRecord {
+            record_name: "REC-VOICE-OPUS".into(),
+            record_type: "MessageEncryptedV3".into(),
+            fields: vec![
+                ("chatID".into(), mk_ck_str("iMessage;-;+15551234567")),
+                ("sender".into(), vec![0x32, 0x00]),
+                ("dcId".into(), mk_ck_str("me@example.com")),
+                ("flags".into(), mk_ck_varint(0x10b005)),
+                ("guid".into(), mk_ck_str("VOICE-OPUS-GUID-3")),
+                ("cm".into(), cm_opus_bytes),
+            ],
+            unencrypted_fields: vec![(
+                "date_played".into(),
+                UnencryptedFieldValue::Int64(750_000_000),
+            )],
+        };
+        let (msg3, _) = project_message_record_into_store(
+            &rec_opus_played,
+            &mut store,
+            &aliases,
+            Some("mailto:me@example.com"),
+        )
+        .unwrap();
+        assert!(msg3.is_from_me);
+        assert!(msg3.is_audio_message);
+        assert_eq!(msg3.played_by, vec!["tel:+15551234567"]);
+
+        // 4. Outgoing audio message with `datePlayed = 0` must NOT set `played_by`,
+        //    and non-audio photo message must keep `is_audio_message = false`.
+        let mut cm_caf = plist::Dictionary::new();
+        cm_caf.insert("g".into(), plist::Value::String("ATT-CAF-1".into()));
+        cm_caf.insert("m".into(), plist::Value::String("audio/x-caf".into()));
+        let mut cm_caf_bytes = Vec::new();
+        plist::to_writer_binary(&mut cm_caf_bytes, &plist::Value::Dictionary(cm_caf)).unwrap();
+
+        let rec_unplayed = DecryptedRecord {
+            record_name: "REC-VOICE-UNPLAYED".into(),
+            record_type: "MessageEncryptedV3".into(),
+            fields: vec![
+                ("chatID".into(), mk_ck_str("iMessage;-;+15551234567")),
+                ("sender".into(), vec![0x32, 0x00]),
+                ("dcId".into(), mk_ck_str("me@example.com")),
+                ("flags".into(), mk_ck_varint(0x10b005)),
+                ("guid".into(), mk_ck_str("VOICE-UNPLAYED-GUID-4")),
+                ("cm".into(), cm_caf_bytes),
+                ("datePlayed".into(), mk_ck_varint(0)),
+            ],
+            unencrypted_fields: vec![],
+        };
+        let (msg4, _) = project_message_record_into_store(
+            &rec_unplayed,
+            &mut store,
+            &aliases,
+            Some("mailto:me@example.com"),
+        )
+        .unwrap();
+        assert!(msg4.is_from_me);
+        assert!(msg4.is_audio_message);
+        assert!(msg4.played_by.is_empty());
+
+        let mut cm_photo = plist::Dictionary::new();
+        cm_photo.insert("g".into(), plist::Value::String("ATT-PHOTO-1".into()));
+        cm_photo.insert("f".into(), plist::Value::String("IMG_001.HEIC".into()));
+        cm_photo.insert("m".into(), plist::Value::String("image/heic".into()));
+        cm_photo.insert("t".into(), plist::Value::String("public.heic".into()));
+        let mut cm_photo_bytes = Vec::new();
+        plist::to_writer_binary(&mut cm_photo_bytes, &plist::Value::Dictionary(cm_photo)).unwrap();
+
+        let rec_photo = DecryptedRecord {
+            record_name: "REC-PHOTO-1".into(),
+            record_type: "MessageEncryptedV3".into(),
+            fields: vec![
+                ("chatID".into(), mk_ck_str("iMessage;-;+15551234567")),
+                ("sender".into(), vec![0x32, 0x00]),
+                ("dcId".into(), mk_ck_str("me@example.com")),
+                ("flags".into(), mk_ck_varint(0x10b005)),
+                ("guid".into(), mk_ck_str("PHOTO-GUID-5")),
+                ("cm".into(), cm_photo_bytes),
+            ],
+            unencrypted_fields: vec![],
+        };
+        let (msg5, _) = project_message_record_into_store(
+            &rec_photo,
+            &mut store,
+            &aliases,
+            Some("mailto:me@example.com"),
+        )
+        .unwrap();
+        assert!(!msg5.is_audio_message);
+        assert!(msg5.played_by.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
