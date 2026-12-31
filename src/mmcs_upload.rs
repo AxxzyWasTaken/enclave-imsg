@@ -12,7 +12,7 @@
 //! chunk_key  = 0x01 || (d[0..16] XOR d[16..32])
 //! ```
 
-use crate::apns::Courier;
+use crate::apns::{topic_hash, ApnsNotification, Courier, CMD_KEEPALIVE, CMD_NO_STORAGE};
 use crate::error::{IMessageError, Result};
 use crate::mmcs::{
     aes256_ctr_crypt, build_container_url, call_with_retry, encrypt_v2_chunk, encrypt_v2_manifest,
@@ -24,6 +24,7 @@ use prost::Message;
 use rand::RngCore;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
@@ -345,11 +346,13 @@ fn encode_plist_dict(dict: &plist::Dictionary) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn await_courier_mmcs_reply(
+fn await_courier_mmcs_reply_queuing(
     courier: &mut Courier,
     expected_cmd: i64,
     req_uuid: &[u8; 16],
+    mut pending: Option<&mut VecDeque<ApnsNotification>>,
 ) -> Result<plist::Dictionary> {
+    let madrid_hash = topic_hash(TOPIC_MADRID);
     let deadline = Instant::now() + TOKEN_REPLY_TIMEOUT;
     loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -362,26 +365,56 @@ fn await_courier_mmcs_reply(
                 "APNs courier timeout waiting for MMCS c={expected_cmd} reply"
             )));
         };
+        if pkt.command == CMD_KEEPALIVE {
+            courier.send_keepalive_ack()?;
+            continue;
+        }
+        if pkt.command == CMD_NO_STORAGE {
+            continue;
+        }
+        if let Some((_ack_id, status)) = pkt.as_ack() {
+            if status != 0 {
+                return Err(IMessageError::Apns(format!(
+                    "APNs rejected outbound MMCS packet with ack status {status}"
+                )));
+            }
+            continue;
+        }
         let Some(notif) = pkt.as_notification() else {
             continue;
         };
         // Immediately acknowledge every incoming 0x0A notification per APNs spec.
         let _ = courier.send_ack(&notif.message_id, 0);
 
-        let Ok(val) = plist::from_bytes::<plist::Value>(&notif.payload) else {
-            continue;
+        let matching_dict = if notif.topic_hash == madrid_hash {
+            plist::from_bytes::<plist::Value>(&notif.payload)
+                .ok()
+                .and_then(plist::Value::into_dictionary)
+                .filter(|dict| {
+                    let cmd = dict.get("c").and_then(plist::Value::as_signed_integer);
+                    let u = dict.get("U").and_then(plist::Value::as_data);
+                    if cmd == Some(expected_cmd) {
+                        u.is_none_or(|b| b == req_uuid)
+                    } else if cmd == Some(255) {
+                        u == Some(&req_uuid[..])
+                    } else {
+                        false
+                    }
+                })
+        } else {
+            None
         };
-        let Some(dict) = val.into_dictionary() else {
-            continue;
-        };
-        let cmd = dict.get("c").and_then(plist::Value::as_signed_integer);
-        if cmd != Some(expected_cmd) {
-            continue;
-        }
-        if let Some(u) = dict.get("U").and_then(plist::Value::as_data) {
-            if u != req_uuid {
-                continue;
+        let Some(dict) = matching_dict else {
+            if let Some(q) = pending.as_deref_mut() {
+                q.push_back(notif);
             }
+            continue;
+        };
+        if dict.get("c").and_then(plist::Value::as_signed_integer) == Some(255) {
+            let status = dict.get("s").and_then(plist::Value::as_signed_integer);
+            return Err(IMessageError::Protocol(format!(
+                "APNs MMCS c={expected_cmd} rejected with c=255 status={status:?}"
+            )));
         }
         if let Some(status) = dict.get("s").and_then(plist::Value::as_signed_integer) {
             if status != 0 {
@@ -401,6 +434,28 @@ pub fn request_upload_token(
     file_len: usize,
     msg_id: i32,
 ) -> Result<(String, String, String)> {
+    request_upload_token_inner(courier, file_sig, file_len, msg_id, None)
+}
+
+/// Same as [`request_upload_token`], preserving any unrelated `0x0A` APNs
+/// notifications that arrive while waiting for the `c = 150` reply in `pending`.
+pub fn request_upload_token_queuing(
+    courier: &mut Courier,
+    file_sig: &[u8],
+    file_len: usize,
+    msg_id: i32,
+    pending: &mut VecDeque<ApnsNotification>,
+) -> Result<(String, String, String)> {
+    request_upload_token_inner(courier, file_sig, file_len, msg_id, Some(pending))
+}
+
+fn request_upload_token_inner(
+    courier: &mut Courier,
+    file_sig: &[u8],
+    file_len: usize,
+    msg_id: i32,
+    pending: Option<&mut VecDeque<ApnsNotification>>,
+) -> Result<(String, String, String)> {
     let mut uuid = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut uuid);
 
@@ -414,7 +469,7 @@ pub fn request_upload_token(
     let payload = encode_plist_dict(&dict)?;
     courier.send_message(TOPIC_MADRID, &payload, msg_id as u32)?;
 
-    let reply = await_courier_mmcs_reply(courier, 150, &uuid)?;
+    let reply = await_courier_mmcs_reply_queuing(courier, 150, &uuid, pending)?;
     let url = reply
         .get("mU")
         .and_then(plist::Value::as_string)
@@ -442,6 +497,37 @@ pub fn request_download_token(
     mmcs_url: &str,
     msg_id: i32,
 ) -> Result<(String, String)> {
+    request_download_token_inner(courier, mmcs_owner, file_sig, mmcs_url, msg_id, None)
+}
+
+/// Same as [`request_download_token`], preserving unrelated `0x0A` APNs
+/// notifications that arrive while waiting for the `c = 151` reply in `pending`.
+pub fn request_download_token_queuing(
+    courier: &mut Courier,
+    mmcs_owner: &str,
+    file_sig: &[u8],
+    mmcs_url: &str,
+    msg_id: i32,
+    pending: &mut VecDeque<ApnsNotification>,
+) -> Result<(String, String)> {
+    request_download_token_inner(
+        courier,
+        mmcs_owner,
+        file_sig,
+        mmcs_url,
+        msg_id,
+        Some(pending),
+    )
+}
+
+fn request_download_token_inner(
+    courier: &mut Courier,
+    mmcs_owner: &str,
+    file_sig: &[u8],
+    mmcs_url: &str,
+    msg_id: i32,
+    pending: Option<&mut VecDeque<ApnsNotification>>,
+) -> Result<(String, String)> {
     let mut uuid = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut uuid);
 
@@ -455,7 +541,7 @@ pub fn request_download_token(
     let payload = encode_plist_dict(&dict)?;
     courier.send_message(TOPIC_MADRID, &payload, msg_id as u32)?;
 
-    let reply = await_courier_mmcs_reply(courier, 151, &uuid)?;
+    let reply = await_courier_mmcs_reply_queuing(courier, 151, &uuid, pending)?;
     let auth_url = reply
         .get("mU")
         .and_then(plist::Value::as_string)
@@ -835,6 +921,31 @@ pub fn upload_attachment(
     prepared: &PreparedAttachment,
     msg_id: i32,
 ) -> Result<UploadedAttachment> {
+    upload_attachment_inner(courier, agent, cfg, prepared, msg_id, None)
+}
+
+/// Same as [`upload_attachment`], preserving any unrelated `0x0A` APNs
+/// notifications that arrive while waiting for the `c = 150` reply in `pending`
+/// so live iMessage / SMS relay traffic is never silently ACKed and dropped.
+pub fn upload_attachment_queuing(
+    courier: &mut Courier,
+    agent: &ureq::Agent,
+    cfg: &MmcsConfig,
+    prepared: &PreparedAttachment,
+    msg_id: i32,
+    pending: &mut VecDeque<ApnsNotification>,
+) -> Result<UploadedAttachment> {
+    upload_attachment_inner(courier, agent, cfg, prepared, msg_id, Some(pending))
+}
+
+fn upload_attachment_inner(
+    courier: &mut Courier,
+    agent: &ureq::Agent,
+    cfg: &MmcsConfig,
+    prepared: &PreparedAttachment,
+    msg_id: i32,
+    mut pending: Option<&mut VecDeque<ApnsNotification>>,
+) -> Result<UploadedAttachment> {
     if prepared.size > MAX_MMCS_DOWNLOAD_BYTES {
         return Err(IMessageError::Protocol(format!(
             "MMCS V1 attachment size {} exceeds limit {MAX_MMCS_DOWNLOAD_BYTES}",
@@ -864,6 +975,7 @@ pub fn upload_attachment(
     let payload = encode_plist_dict(&dict)?;
     courier.send_message(TOPIC_MADRID, &payload, msg_id as u32)?;
 
+    let madrid_hash = topic_hash(TOPIC_MADRID);
     let deadline = Instant::now() + TOKEN_REPLY_TIMEOUT;
     let reply = loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -876,29 +988,49 @@ pub fn upload_attachment(
                 "APNs courier timeout waiting for MMCS c=150 reply".into(),
             ));
         };
+        if pkt.command == CMD_KEEPALIVE {
+            courier.send_keepalive_ack()?;
+            continue;
+        }
+        if pkt.command == CMD_NO_STORAGE {
+            continue;
+        }
+        if let Some((_ack_id, status)) = pkt.as_ack() {
+            if status != 0 {
+                return Err(IMessageError::Apns(format!(
+                    "APNs rejected outbound MMCS c=150 packet with ack status {status}"
+                )));
+            }
+            continue;
+        }
         let Some(notif) = pkt.as_notification() else {
             continue;
         };
         let _ = courier.send_ack(&notif.message_id, 0);
-        let Ok(val) = plist::from_bytes::<plist::Value>(&notif.payload) else {
-            continue;
+        let matching_dict = if notif.topic_hash == madrid_hash {
+            plist::from_bytes::<plist::Value>(&notif.payload)
+                .ok()
+                .and_then(plist::Value::into_dictionary)
+                .filter(|d| {
+                    let cmd = d.get("c").and_then(plist::Value::as_signed_integer);
+                    let rid = d.get("i").and_then(plist::Value::as_signed_integer);
+                    rid == Some(msg_id as i64) && matches!(cmd, Some(150) | Some(255))
+                })
+        } else {
+            None
         };
-        let Some(d) = val.into_dictionary() else {
+        let Some(d) = matching_dict else {
+            if let Some(q) = pending.as_deref_mut() {
+                q.push_back(notif);
+            }
             continue;
         };
         let cmd = d.get("c").and_then(plist::Value::as_signed_integer);
-        let rid = d.get("i").and_then(plist::Value::as_signed_integer);
-        if rid != Some(msg_id as i64) {
-            continue;
-        }
         if cmd == Some(255) {
             let status = d.get("s").and_then(plist::Value::as_signed_integer);
             return Err(IMessageError::Protocol(format!(
                 "APNs MMCS c=150 rejected with c=255 status={status:?}"
             )));
-        }
-        if cmd != Some(150) {
-            continue;
         }
         if let Some(status) = d.get("s").and_then(plist::Value::as_signed_integer) {
             if status != 0 {
@@ -1521,5 +1653,134 @@ mod tests {
         assert_eq!(uploaded.receipt.as_deref(), Some("RCPT-RETRY-OK"));
         assert_eq!(put_attempts.load(Ordering::SeqCst), 2);
         handle.join().unwrap();
+    }
+
+    fn make_test_notif_packet(topic: &str, msg_id: u32, payload: Vec<u8>) -> crate::apns::Packet {
+        use crate::apns::{Packet, PackedKey, PackedValue, CMD_MESSAGE};
+        Packet {
+            command: CMD_MESSAGE,
+            attrs: vec![
+                (PackedKey::FieldId(1), PackedValue::Bytes(vec![0x11; 32])),
+                (
+                    PackedKey::FieldId(2),
+                    PackedValue::Bytes(topic_hash(topic).to_vec()),
+                ),
+                (
+                    PackedKey::FieldId(4),
+                    PackedValue::Bytes(msg_id.to_be_bytes().to_vec()),
+                ),
+                (PackedKey::FieldId(3), PackedValue::Bytes(payload)),
+            ],
+        }
+    }
+
+    #[test]
+    fn upload_attachment_queuing_preserves_interleaved_notifications() {
+        use crate::apns::{Packet, CMD_KEEPALIVE};
+
+        let mut courier = Courier::dummy_capturing_for_test(vec![0x11; 32]);
+        let prepared = prepare_attachment(b"hello mmcs payload", [0x22; 32]);
+        let msg_id = 777i32;
+
+        // 1. Interleaved keepalive, a c=100 iMessage notification, and an SMS relay
+        // notification arrive BEFORE the matching c=150 MMCS upload reply.
+        let mut c100_dict = plist::Dictionary::new();
+        c100_dict.insert("c".into(), plist::Value::Integer(100u64.into()));
+        let c100_bytes = encode_plist_dict(&c100_dict).unwrap();
+
+        let mut sms_dict = plist::Dictionary::new();
+        sms_dict.insert("c".into(), plist::Value::Integer(143u64.into()));
+        let sms_bytes = encode_plist_dict(&sms_dict).unwrap();
+
+        let auth_resp = mmcs_proto::AuthorizePutResponse {
+            targets: vec![],
+            flags: 0,
+            confirm_data: None,
+            current_states: vec![mmcs_proto::authorize_put_response::State {
+                signature: prepared.file_sig.clone(),
+                status: 0,
+                receipt: Some("ALREADY-STORED".into()),
+                manifest_id: None,
+            }],
+        };
+        let mut c150_reply = plist::Dictionary::new();
+        c150_reply.insert("c".into(), plist::Value::Integer(150u64.into()));
+        c150_reply.insert("i".into(), plist::Value::Integer((msg_id as i64).into()));
+        c150_reply.insert("s".into(), plist::Value::Integer(0u64.into()));
+        c150_reply.insert(
+            "mR".into(),
+            plist::Value::String("https://p01-content.icloud.com".into()),
+        );
+        c150_reply.insert("mU".into(), plist::Value::String("OWNER-1".into()));
+        c150_reply.insert(
+            "cB".into(),
+            plist::Value::Data(auth_resp.encode_to_vec()),
+        );
+        let c150_bytes = encode_plist_dict(&c150_reply).unwrap();
+
+        courier.push_test_packet(Packet {
+            command: CMD_KEEPALIVE,
+            attrs: vec![],
+        });
+        courier.push_test_packet(make_test_notif_packet(TOPIC_MADRID, 10, c100_bytes.clone()));
+        courier.push_test_packet(make_test_notif_packet(
+            "com.apple.private.alloy.sms",
+            11,
+            sms_bytes.clone(),
+        ));
+        courier.push_test_packet(make_test_notif_packet(TOPIC_MADRID, 12, c150_bytes));
+
+        let mut pending = VecDeque::new();
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let cfg = MmcsConfig::default();
+        let uploaded =
+            upload_attachment_queuing(&mut courier, &agent, &cfg, &prepared, msg_id, &mut pending)
+                .expect("c=150 upload reply should succeed");
+        assert_eq!(uploaded.receipt.as_deref(), Some("ALREADY-STORED"));
+        assert_eq!(
+            pending.len(),
+            2,
+            "both unrelated 0x0A notifications must be queued rather than dropped"
+        );
+        assert_eq!(pending[0].payload, c100_bytes);
+        assert_eq!(pending[1].payload, sms_bytes);
+    }
+
+    #[test]
+    fn request_upload_token_queuing_preserves_interleaved_notifications() {
+        use crate::apns::{Packet, CMD_KEEPALIVE};
+
+        let mut courier = Courier::dummy_capturing_for_test(vec![0x33; 32]);
+        let mut c100_dict = plist::Dictionary::new();
+        c100_dict.insert("c".into(), plist::Value::Integer(100u64.into()));
+        let c100_bytes = encode_plist_dict(&c100_dict).unwrap();
+
+        let mut c150_reply = plist::Dictionary::new();
+        c150_reply.insert("c".into(), plist::Value::Integer(150u64.into()));
+        c150_reply.insert("s".into(), plist::Value::Integer(0u64.into()));
+        c150_reply.insert(
+            "mU".into(),
+            plist::Value::String("https://p01-content.icloud.com/OWNER-2".into()),
+        );
+        c150_reply.insert("mO".into(), plist::Value::String("OWNER-2".into()));
+        c150_reply.insert("mT".into(), plist::Value::String("TOK-2".into()));
+        let c150_bytes = encode_plist_dict(&c150_reply).unwrap();
+
+        courier.push_test_packet(Packet {
+            command: CMD_KEEPALIVE,
+            attrs: vec![],
+        });
+        courier.push_test_packet(make_test_notif_packet(TOPIC_MADRID, 20, c100_bytes.clone()));
+        courier.push_test_packet(make_test_notif_packet(TOPIC_MADRID, 21, c150_bytes));
+
+        let mut pending = VecDeque::new();
+        let (url, owner, token) =
+            request_upload_token_queuing(&mut courier, &[0x81; 21], 128, 42, &mut pending)
+                .expect("token request should succeed");
+        assert_eq!(url, "https://p01-content.icloud.com/OWNER-2");
+        assert_eq!(owner, "OWNER-2");
+        assert_eq!(token, "TOK-2");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].payload, c100_bytes);
     }
 }

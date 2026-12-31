@@ -684,6 +684,8 @@ pub struct SmsRelayEventMeta {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SmsRelayEvent {
     IncomingMessage(IncomingSmsMessage),
+    /// Outgoing SMS (`c = 143`) or MMS (`c = 144`) carbon copy forwarded from a paired iPhone.
+    OutgoingMessage(IncomingSmsMessage),
     EnableResponse(SmsRelayEnableResponse),
     SendConfirmed {
         guid: Option<String>,
@@ -1097,8 +1099,9 @@ pub fn decode_sms_relay_event(
     meta: &SmsRelayEventMeta,
 ) -> Result<SmsRelayEvent> {
     match command as u64 {
-        CMD_SMS_INCOMING | CMD_MMS_INCOMING => {
-            let is_mms = command as u64 == CMD_MMS_INCOMING;
+        CMD_SMS_INCOMING | CMD_MMS_INCOMING | CMD_SMS_OUTGOING | CMD_MMS_OUTGOING => {
+            let is_outgoing = matches!(command as u64, CMD_SMS_OUTGOING | CMD_MMS_OUTGOING);
+            let is_mms = matches!(command as u64, CMD_MMS_INCOMING | CMD_MMS_OUTGOING);
             let guid = dict_guid(dict, &["g", "guid", "U"], meta.uuid.as_deref())
                 .unwrap_or_else(|| random_uuid().1);
             let sender = dict
@@ -1109,26 +1112,44 @@ pub fn decode_sms_relay_event(
                 .map(normalize_sms_handle)
                 .or_else(|| meta.sender.as_deref().map(normalize_sms_handle))
                 .unwrap_or_default();
+            let participants = dict
+                .get("p")
+                .or_else(|| dict.get("participants"))
+                .or_else(|| dict.get("d"))
+                .map(|val| {
+                    if let Some(arr) = val.as_array() {
+                        arr.iter()
+                            .filter_map(plist::Value::as_string)
+                            .map(normalize_sms_handle)
+                            .filter(|s| !s.is_empty())
+                            .take(crate::messages::MAX_MESSAGE_PARTICIPANTS)
+                            .collect::<Vec<_>>()
+                    } else if let Some(single) = val.as_string() {
+                        let norm = normalize_sms_handle(single);
+                        if norm.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![norm]
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .unwrap_or_default();
             let receiver = dict
                 .get("r")
                 .or_else(|| dict.get("receiver"))
                 .and_then(plist::Value::as_string)
                 .map(normalize_sms_handle)
-                .or_else(|| meta.target_uri.as_deref().map(normalize_sms_handle));
-            let participants = dict
-                .get("p")
-                .or_else(|| dict.get("participants"))
-                .or_else(|| dict.get("d"))
-                .and_then(plist::Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(plist::Value::as_string)
-                        .map(normalize_sms_handle)
-                        .filter(|s| !s.is_empty())
-                        .take(crate::messages::MAX_MESSAGE_PARTICIPANTS)
-                        .collect::<Vec<_>>()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    if is_outgoing {
+                        participants.first().cloned()
+                    } else {
+                        None
+                    }
                 })
-                .unwrap_or_default();
+                .or_else(|| meta.target_uri.as_deref().map(normalize_sms_handle));
             let text = dict
                 .get("t")
                 .or_else(|| dict.get("text"))
@@ -1153,8 +1174,14 @@ pub fn decode_sms_relay_event(
                 .or_else(|| dict.get("service"))
                 .and_then(plist::Value::as_string)
                 .map(str::to_owned)
-                .unwrap_or_else(|| if is_mms || !parts.is_empty() { "MMS".into() } else { "SMS".into() });
-            Ok(SmsRelayEvent::IncomingMessage(IncomingSmsMessage {
+                .unwrap_or_else(|| {
+                    if is_mms || !parts.is_empty() {
+                        "MMS".into()
+                    } else {
+                        "SMS".into()
+                    }
+                });
+            let msg = IncomingSmsMessage {
                 guid,
                 sender,
                 receiver,
@@ -1166,7 +1193,12 @@ pub fn decode_sms_relay_event(
                 timestamp_ns,
                 service,
                 verified: meta.verified,
-            }))
+            };
+            if is_outgoing {
+                Ok(SmsRelayEvent::OutgoingMessage(msg))
+            } else {
+                Ok(SmsRelayEvent::IncomingMessage(msg))
+            }
         }
         CMD_SMS_ENABLE_CONFIRM => {
             let disabled = dict
@@ -1736,6 +1768,63 @@ mod tests {
                 assert_eq!(msg.participants.len(), crate::messages::MAX_MESSAGE_PARTICIPANTS);
             }
             other => panic!("expected IncomingMessage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_outgoing_sms_and_mms_carbon_copies() {
+        let out_sms = OutgoingSmsMessage::new_sms(vec!["tel:+14155550199".into()], "sent from phone");
+        let sms_raw = out_sms.encode_inner_bplist().unwrap();
+        let sms_dict = plist::from_bytes::<plist::Value>(&sms_raw)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let meta = SmsRelayEventMeta {
+            sender: Some("tel:+14155550100".into()),
+            target_uri: Some("tel:+14155550100".into()),
+            uuid: Some(out_sms.guid.clone()),
+            timestamp_ns: Some(123_456),
+            verified: Some(true),
+        };
+        let ev143 = decode_sms_relay_event(CMD_SMS_OUTGOING as i64, &sms_dict, &meta).unwrap();
+        match ev143 {
+            SmsRelayEvent::OutgoingMessage(msg) => {
+                assert_eq!(msg.guid, out_sms.guid);
+                assert_eq!(msg.sender, "+14155550100");
+                assert_eq!(msg.receiver.as_deref(), Some("+14155550199"));
+                assert_eq!(msg.participants, vec!["+14155550199"]);
+                assert_eq!(msg.text, "sent from phone");
+                assert!(!msg.is_mms);
+                assert_eq!(msg.verified, Some(true));
+            }
+            other => panic!("expected OutgoingMessage for c=143, got {other:?}"),
+        }
+
+        let out_mms = OutgoingSmsMessage::new_mms(
+            vec!["+14155550199".into(), "+14155550188".into()],
+            "",
+            Some("Weekend".into()),
+            vec![SmsRelayContentPart {
+                mime_type: "image/jpeg".into(),
+                filename: Some("photo.jpg".into()),
+                data: vec![0xFF, 0xD8, 0xFF],
+            }],
+        );
+        let mms_raw = out_mms.encode_inner_bplist().unwrap();
+        let mms_dict = plist::from_bytes::<plist::Value>(&mms_raw)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let ev144 = decode_sms_relay_event(CMD_MMS_OUTGOING as i64, &mms_dict, &meta).unwrap();
+        match ev144 {
+            SmsRelayEvent::OutgoingMessage(msg) => {
+                assert_eq!(msg.guid, out_mms.guid);
+                assert_eq!(msg.participants, vec!["+14155550199", "+14155550188"]);
+                assert_eq!(msg.subject.as_deref(), Some("Weekend"));
+                assert_eq!(msg.parts.len(), 1);
+                assert!(msg.is_mms);
+            }
+            other => panic!("expected OutgoingMessage for c=144, got {other:?}"),
         }
     }
 }

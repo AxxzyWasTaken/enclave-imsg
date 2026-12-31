@@ -3295,6 +3295,8 @@ pub struct Courier {
     last_clock_pair: (Instant, SystemTime),
     #[cfg(test)]
     outbound_capture: Option<Vec<(String, Vec<u8>)>>,
+    #[cfg(test)]
+    inbound_test_packets: std::collections::VecDeque<Packet>,
 }
 
 impl Courier {
@@ -3342,7 +3344,13 @@ impl Courier {
             idle_keepalive_interval: Some(DEFAULT_IDLE_KEEPALIVE_INTERVAL),
             last_clock_pair: (now_mono, now_wall),
             outbound_capture: capture.then(Vec::new),
+            inbound_test_packets: std::collections::VecDeque::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_packet(&mut self, pkt: Packet) {
+        self.inbound_test_packets.push_back(pkt);
     }
 
     #[cfg(test)]
@@ -3545,6 +3553,8 @@ impl Courier {
             last_clock_pair: (now_mono, now_wall),
             #[cfg(test)]
             outbound_capture: None,
+            #[cfg(test)]
+            inbound_test_packets: std::collections::VecDeque::new(),
         };
 
         // 0x07 Connect -> 0x08 ConnectAck
@@ -3727,6 +3737,10 @@ impl Courier {
 
     /// Encode and write one `apns-pack-v1` packet using this connection's [`SendCache`].
     pub fn send_packet(&mut self, command: u8, attrs: &[(PackedKey, PackedValue)]) -> Result<()> {
+        #[cfg(test)]
+        if self.outbound_capture.is_some() && matches!(command, CMD_ACK | CMD_KEEPALIVE_ACK) {
+            return Ok(());
+        }
         let wire = pack_encode_with_cache(command, attrs, &mut self.send_cache);
         self.send_raw_packet(&wire)
     }
@@ -4082,6 +4096,10 @@ impl Courier {
     /// blackholed NAT or post-suspend socket fails fast and triggers reconnect.
     pub fn read_packet_timeout(&mut self, timeout: Duration) -> Result<Option<Packet>> {
         self.check_liveness()?;
+        #[cfg(test)]
+        if let Some(pkt) = self.inbound_test_packets.pop_front() {
+            return Ok(Some(pkt));
+        }
         let effective_timeout = if let Some(sent_at) = self.pending_keepalive_since {
             let rem = self.keepalive_ack_timeout.saturating_sub(sent_at.elapsed());
             if rem.is_zero() {

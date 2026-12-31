@@ -2098,6 +2098,156 @@ pub struct DeviceTarget {
     pub linked_uris: Vec<String>,
 }
 
+/// Normalize an iMessage handle URI (`mailto:` / `tel:`) for exact identity matching.
+///
+/// Strips formatting punctuation (spaces, hyphens, parentheses, dots) on `tel:` numbers
+/// and lowercases `mailto:` addresses while never performing loose suffix matching.
+pub fn normalize_uri_for_match(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("mailto:"))
+        .map(|_| trimmed[7..].trim())
+    {
+        return format!("mailto:{}", rest.to_ascii_lowercase());
+    }
+    if let Some(rest) = trimmed
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("tel:"))
+        .map(|_| trimmed[4..].trim())
+    {
+        let mut cleaned = String::with_capacity(rest.len());
+        let mut valid_phone = true;
+        for c in rest.chars() {
+            if c.is_ascii_digit() || (c == '+' && cleaned.is_empty()) {
+                cleaned.push(c);
+            } else if matches!(c, ' ' | '-' | '(' | ')' | '.') {
+                continue;
+            } else {
+                valid_phone = false;
+                break;
+            }
+        }
+        if valid_phone && cleaned.bytes().any(|b| b.is_ascii_digit()) {
+            return format!("tel:{cleaned}");
+        }
+        return format!("tel:{}", rest.to_ascii_lowercase());
+    }
+    if trimmed.contains('@') {
+        return format!("mailto:{}", trimmed.to_ascii_lowercase());
+    }
+    let mut cleaned = String::with_capacity(trimmed.len());
+    let mut valid_phone = true;
+    for c in trimmed.chars() {
+        if c.is_ascii_digit() || (c == '+' && cleaned.is_empty()) {
+            cleaned.push(c);
+        } else if matches!(c, ' ' | '-' | '(' | ')' | '.') {
+            continue;
+        } else {
+            valid_phone = false;
+            break;
+        }
+    }
+    if valid_phone && cleaned.bytes().any(|b| b.is_ascii_digit()) {
+        return format!("tel:{cleaned}");
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+const MAX_LINKED_URIS_PER_DEVICE: usize = 32;
+
+/// Return `true` when two [`DeviceTarget`] entries represent the exact same physical
+/// device and cryptographic identity keys (push token, IDS identity, NGM device public
+/// key, and Tetra identity public key).
+pub fn device_targets_same_keys(a: &DeviceTarget, b: &DeviceTarget) -> bool {
+    a.push_token == b.push_token
+        && a.identity == b.identity
+        && a.ngm.as_ref().map(|n| n.device_public) == b.ngm.as_ref().map(|n| n.device_public)
+        && a.tetra.as_ref().map(|t| t.id_pub.as_slice())
+            == b.tetra.as_ref().map(|t| t.id_pub.as_slice())
+}
+
+/// Merge URI bindings from `existing` into `incoming` ONLY when both entries share the
+/// exact same push token and cryptographic identity keys.
+///
+/// On key rotation (`!device_targets_same_keys`), returns `incoming.clone()` verbatim
+/// without carrying over stale URI bindings from the prior key.
+pub fn merge_device_target(existing: &DeviceTarget, incoming: &DeviceTarget) -> DeviceTarget {
+    let mut merged = incoming.clone();
+    if !device_targets_same_keys(existing, incoming) {
+        return merged;
+    }
+    let mut seen: Vec<String> = Vec::with_capacity(1 + merged.linked_uris.len());
+    let primary = normalize_uri_for_match(&merged.participant);
+    if !primary.is_empty() {
+        seen.push(primary);
+    }
+    merged.linked_uris.retain(|u| {
+        let norm = normalize_uri_for_match(u);
+        if norm.is_empty() || seen.iter().any(|s| s == &norm) {
+            return false;
+        }
+        seen.push(norm);
+        true
+    });
+    for cand in std::iter::once(existing.participant.as_str())
+        .chain(existing.linked_uris.iter().map(String::as_str))
+    {
+        if merged.linked_uris.len() >= MAX_LINKED_URIS_PER_DEVICE {
+            break;
+        }
+        let trimmed = cand.trim();
+        let norm = normalize_uri_for_match(trimmed);
+        if norm.is_empty() || seen.iter().any(|s| s == &norm) {
+            continue;
+        }
+        seen.push(norm);
+        merged.linked_uris.push(trimmed.to_owned());
+    }
+    merged
+}
+
+/// Extract plain visible text from an iMessage `"x"` XHTML body, stripping tags
+/// (including `<FILE .../>` attachment placeholders) and decoding basic XML entities.
+fn extract_plain_text_from_xml(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len().min(4096));
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    for ch in xml.chars() {
+        if in_tag {
+            if ch == '>' {
+                let t = tag_buf.trim().to_ascii_lowercase();
+                if t == "br" || t == "br/" || t == "br /" || t == "/p" || t == "/div" {
+                    out.push('\n');
+                }
+                tag_buf.clear();
+                in_tag = false;
+            } else if tag_buf.len() < 32 {
+                tag_buf.push(ch);
+            }
+        } else if ch == '<' {
+            in_tag = true;
+            tag_buf.clear();
+        } else {
+            out.push(ch);
+        }
+    }
+    let decoded = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&#10;", "\n")
+        .replace("&#13;", "\r")
+        .replace(['\u{fffc}', '\u{fffd}'], "");
+    decoded.trim().to_owned()
+}
+
 /// Minimum acceptable E2E protocol floor enforced by [`Messenger`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MinEncryption {
@@ -2366,11 +2516,32 @@ impl IMMessage {
                 })
             });
         let raw_text = get_s("t").unwrap_or_default();
-        let text = if !attachments.is_empty() && raw_text.contains('\u{fffc}') {
+        let mut text = if !attachments.is_empty() && raw_text.contains('\u{fffc}') {
             raw_text.replace('\u{fffc}', "").trim().to_owned()
         } else {
             raw_text
         };
+        if text.replace(['\u{fffc}', '\u{fffd}'], "").trim().is_empty() {
+            if !rich_text.is_empty() {
+                let from_ati: String = rich_text
+                    .iter()
+                    .map(|r| r.text.as_str())
+                    .collect::<String>()
+                    .replace(['\u{fffc}', '\u{fffd}'], "");
+                let trimmed = from_ati.trim();
+                if !trimmed.is_empty() {
+                    text = trimmed.to_owned();
+                }
+            }
+            if text.replace(['\u{fffc}', '\u{fffd}'], "").trim().is_empty() {
+                if let Some(x) = xml.as_deref() {
+                    let from_xml = extract_plain_text_from_xml(x);
+                    if !from_xml.is_empty() {
+                        text = from_xml;
+                    }
+                }
+            }
+        }
         let is_audio_message = d
             .get("am")
             .and_then(|v| {
@@ -3175,17 +3346,17 @@ impl Messenger {
     }
 
     /// Return `true` if `uri` matches `self_handle` or any configured `self_aliases`
-    /// (case-insensitively).
+    /// (case-insensitively and across normalized `tel:` formatting).
     pub fn is_self_handle(&self, uri: &str) -> bool {
-        let u = uri.trim();
+        let u = normalize_uri_for_match(uri);
         if u.is_empty() {
             return false;
         }
-        u.eq_ignore_ascii_case(self.self_handle.trim())
+        u == normalize_uri_for_match(&self.self_handle)
             || self
                 .self_aliases
                 .iter()
-                .any(|a| u.eq_ignore_ascii_case(a.trim()))
+                .any(|a| u == normalize_uri_for_match(a))
     }
 
     /// Build the deduplicated `id-query` URI list for an outbound Madrid send:
@@ -3570,7 +3741,11 @@ impl Messenger {
             let now = Instant::now();
             for t in &targets {
                 let key = (topic.to_owned(), t.push_token.clone());
-                self.peer_cache.insert(key.clone(), t.clone());
+                let stored = match self.peer_cache.get(&key) {
+                    Some(existing) => merge_device_target(existing, t),
+                    None => t.clone(),
+                };
+                self.peer_cache.insert(key.clone(), stored);
                 self.peer_cache_ts.insert(key, now);
                 if let Some(ngm) = &t.ngm {
                     self.record_peer_ngm_pub(topic, &t.push_token, ngm.device_public);
@@ -4032,6 +4207,25 @@ impl Messenger {
         participants
     }
 
+    /// Upload a prepared MMCS V1 attachment over this messenger's APNs courier while
+    /// preserving any unrelated `0x0A` notifications in `self.pending_notifications`.
+    pub fn upload_attachment_v1(
+        &mut self,
+        agent: &ureq::Agent,
+        mmcs_cfg: &MmcsConfig,
+        prepared: &crate::mmcs_upload::PreparedAttachment,
+        msg_id: i32,
+    ) -> Result<crate::mmcs_upload::UploadedAttachment> {
+        crate::mmcs_upload::upload_attachment_queuing(
+            &mut self.courier,
+            agent,
+            mmcs_cfg,
+            prepared,
+            msg_id,
+            &mut self.pending_notifications,
+        )
+    }
+
     /// Encrypt and upload a file via MMCS (`c = 150`), then send an uncompressed
     /// `<FILE .../>` iMessage (`c = 100`) to `targets`.
     #[allow(clippy::too_many_arguments)]
@@ -4051,13 +4245,7 @@ impl Messenger {
         let prepared = crate::mmcs_upload::prepare_attachment(data, key);
         let agent = crate::mmcs::mmcs_agent();
         let msg_id = random_msg_id();
-        let uploaded = crate::mmcs_upload::upload_attachment(
-            &mut self.courier,
-            &agent,
-            mmcs_cfg,
-            &prepared,
-            msg_id,
-        )?;
+        let uploaded = self.upload_attachment_v1(&agent, mmcs_cfg, &prepared, msg_id)?;
         let dims = crate::mmcs_upload::parse_image_dimensions(data);
         let att = AttachmentXml {
             name: filename.to_owned(),
@@ -4122,13 +4310,7 @@ impl Messenger {
         let prepared = crate::mmcs_upload::prepare_attachment(data, key);
         let agent = crate::mmcs::mmcs_agent();
         let msg_id = random_msg_id();
-        let uploaded = crate::mmcs_upload::upload_attachment(
-            &mut self.courier,
-            &agent,
-            mmcs_cfg,
-            &prepared,
-            msg_id,
-        )?;
+        let uploaded = self.upload_attachment_v1(&agent, mmcs_cfg, &prepared, msg_id)?;
         let mut att = AttachmentXml::audio_message(
             uploaded.url,
             uploaded.object,
@@ -5151,7 +5333,17 @@ impl Messenger {
                     continue;
                 }
                 let key = (topic.to_owned(), tok.clone());
-                self.peer_cache.entry(key.clone()).or_insert_with(|| dev.clone());
+                match self.peer_cache.entry(key.clone()) {
+                    std::collections::hash_map::Entry::Occupied(mut occ) => {
+                        // Keep fresher cached key material as base while enriching
+                        // `linked_uris` when cryptographic identity keys match.
+                        let merged = merge_device_target(dev, occ.get());
+                        occ.insert(merged);
+                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        vac.insert(dev.clone());
+                    }
+                }
                 self.peer_cache_ts.entry(key).or_insert(now);
                 if let Some(ngm) = &dev.ngm {
                     self.record_peer_ngm_pub(topic, tok, ngm.device_public);
@@ -5962,8 +6154,8 @@ impl Messenger {
             let sender_is_self = sender.as_deref().is_some_and(|s| self.is_self_handle(s));
             if !sender_is_self {
                 return Err(IMessageError::Crypto(format!(
-                    "rejected SMS relay c={cmd} payload from non-self sender {:?}",
-                    sender.as_deref().unwrap_or("<missing>")
+                    "rejected SMS relay c={cmd} payload from non-self sender (present={})",
+                    sender.is_some()
                 )));
             }
             if let Some(tok) = sender_token.as_deref() {
@@ -5973,8 +6165,7 @@ impl Messenger {
                 {
                     if !self.is_self_device_target(cached) {
                         return Err(IMessageError::Crypto(format!(
-                            "rejected SMS relay c={cmd} payload from non-self device {}",
-                            cached.participant
+                            "rejected SMS relay c={cmd} payload from non-self device"
                         )));
                     }
                 }
@@ -6040,8 +6231,8 @@ impl Messenger {
             let sender_is_self = sender.as_deref().is_some_and(|s| self.is_self_handle(s));
             if !sender_is_self {
                 return Err(IMessageError::Crypto(format!(
-                    "rejected unencrypted SMS relay c={cmd} control frame from non-self sender {:?}",
-                    sender.as_deref().unwrap_or("<missing>")
+                    "rejected unencrypted SMS relay c={cmd} control frame from non-self sender (present={})",
+                    sender.is_some()
                 )));
             }
             if let Some(tok) = sender_token.as_deref() {
@@ -6051,8 +6242,7 @@ impl Messenger {
                 {
                     if !self.is_self_device_target(cached) {
                         return Err(IMessageError::Crypto(format!(
-                            "rejected unencrypted SMS relay c={cmd} control frame from non-self device {}",
-                            cached.participant
+                            "rejected unencrypted SMS relay c={cmd} control frame from non-self device"
                         )));
                     }
                 }
@@ -6449,15 +6639,15 @@ impl Messenger {
     }
 
     fn device_matches_sender_uri(dev: &DeviceTarget, sender_uri: &str) -> bool {
-        let s = sender_uri.trim();
+        let s = normalize_uri_for_match(sender_uri);
         if s.is_empty() {
             return false;
         }
-        dev.participant.trim().eq_ignore_ascii_case(s)
+        normalize_uri_for_match(&dev.participant) == s
             || dev
                 .linked_uris
                 .iter()
-                .any(|u| u.trim().eq_ignore_ascii_case(s))
+                .any(|u| normalize_uri_for_match(u) == s)
     }
 
     /// Enforce the global skipped-message-key budget across all live PQ3/Tetra
@@ -6538,9 +6728,8 @@ impl Messenger {
                     stale_cached = Some(cached.clone());
                 } else {
                     log::warn!(
-                        "Rejected peer_cache key-to-handle mismatch: claimed sender {:?} does not match cached device participant {:?}",
-                        claimed_uri,
-                        cached.participant
+                        "Rejected peer_cache key-to-handle mismatch (topic={topic}, linked_uris={})",
+                        cached.linked_uris.len()
                     );
                 }
             }
@@ -12133,5 +12322,191 @@ mod tests {
             "global skipped keys {total_after} exceeded cap {}",
             crate::tetra::MAX_SKIPPED_KEYS_GLOBAL
         );
+    }
+
+    #[test]
+    fn from_inner_dict_falls_back_to_ati_rich_text_and_xml_text() {
+        use crate::message_ops::build_ati_blob;
+
+        // 1. iOS 18+ rich-text message with empty `t` but valid `ati` blob.
+        let ati = build_ati_blob(&[
+            RichTextRun {
+                text: "Hello ".into(),
+                bold: true,
+                ..Default::default()
+            },
+            RichTextRun {
+                text: "iPhone".into(),
+                italic: true,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+        let mut d = plist::Dictionary::new();
+        d.insert("t".into(), plist::Value::String("\u{fffc}".into()));
+        d.insert("ati".into(), plist::Value::Data(ati));
+        let msg = IMMessage::from_inner_dict(&d, "GUID-ATI-1", "tel:+15550001111").unwrap();
+        assert_eq!(msg.text, "Hello iPhone");
+
+        // 2. XML-only body text fallback (decodes entities and strips HTML tags).
+        let mut d_xml = plist::Dictionary::new();
+        d_xml.insert(
+            "x".into(),
+            plist::Value::String(
+                "<html><body><span>Salt &amp; Pepper</span><br/>Line 2</body></html>".into(),
+            ),
+        );
+        let msg_xml =
+            IMMessage::from_inner_dict(&d_xml, "GUID-XML-1", "tel:+15550001111").unwrap();
+        assert_eq!(msg_xml.text, "Salt & Pepper\nLine 2");
+
+        // 3. Attachment-only `<FILE .../>` XML keeps empty text while preserving attachment.
+        let mut d_file = plist::Dictionary::new();
+        d_file.insert("t".into(), plist::Value::String("\u{fffc}".into()));
+        d_file.insert(
+            "x".into(),
+            plist::Value::String(
+                "<html><body><FILE name=\"pic.jpg\" mmcs-url=\"https://p01-content.icloud.com/a\" mmcs-owner=\"o\" file-size=\"12\" mmcs-signature-hex=\"810000000000000000000000000000000000000000\" decryption-key=\"0000000000000000000000000000000000000000000000000000000000000000\"/></body></html>"
+                    .into(),
+            ),
+        );
+        let msg_file =
+            IMMessage::from_inner_dict(&d_file, "GUID-FILE-1", "tel:+15550001111").unwrap();
+        assert_eq!(msg_file.text, "");
+        assert_eq!(msg_file.attachments.len(), 1);
+    }
+
+    #[test]
+    fn merge_device_target_preserves_linked_uris_for_same_key_and_resets_on_rotation() {
+        let id_a = IdsMessageIdentity::generate().unwrap();
+        let id_b = IdsMessageIdentity::generate().unwrap();
+        let ngm_a = NgmIdentity::generate().unwrap();
+        let ngm_b = NgmIdentity::generate().unwrap();
+        let tok = vec![0x42; 32];
+
+        let dev_tel = DeviceTarget {
+            participant: "tel:+15550001111".into(),
+            push_token: tok.clone(),
+            session_token: vec![1],
+            identity: id_a.public_identity(),
+            ngm: Some(NgmDevicePublic {
+                device_public: ngm_a.device_public_compact(),
+                prekey_public: ngm_a.prekey_public_compact(),
+                prekey_timestamp_bits: 1,
+                prekey_signature: [0u8; 64],
+                tetra_version: Some(15),
+            }),
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let dev_mail_same_key = DeviceTarget {
+            participant: "mailto:alt@example.com".into(),
+            ..dev_tel.clone()
+        };
+        let merged = merge_device_target(&dev_tel, &dev_mail_same_key);
+        assert_eq!(merged.participant, "mailto:alt@example.com");
+        assert_eq!(merged.linked_uris, vec!["tel:+15550001111".to_owned()]);
+        assert!(Messenger::device_matches_sender_uri(
+            &merged,
+            "tel:+1 (555) 000-1111"
+        ));
+        assert!(Messenger::device_matches_sender_uri(
+            &merged,
+            "MAILTO:ALT@EXAMPLE.COM"
+        ));
+        assert!(!Messenger::device_matches_sender_uri(
+            &merged,
+            "tel:+15550002222"
+        ));
+
+        // On identity/NGM key rotation, old URIs must NOT carry over to the new key.
+        let dev_rotated = DeviceTarget {
+            participant: "mailto:new@example.com".into(),
+            identity: id_b.public_identity(),
+            ngm: Some(NgmDevicePublic {
+                device_public: ngm_b.device_public_compact(),
+                prekey_public: ngm_b.prekey_public_compact(),
+                prekey_timestamp_bits: 2,
+                prekey_signature: [0u8; 64],
+                tetra_version: Some(15),
+            }),
+            ..dev_tel.clone()
+        };
+        let after_rotate = merge_device_target(&merged, &dev_rotated);
+        assert_eq!(after_rotate.participant, "mailto:new@example.com");
+        assert!(after_rotate.linked_uris.is_empty());
+    }
+
+    #[test]
+    fn poll_messages_merges_linked_uris_without_overwriting_rotated_peer_cache() {
+        let id_old = IdsMessageIdentity::generate().unwrap();
+        let id_new = IdsMessageIdentity::generate().unwrap();
+        let tok = vec![0x55; 32];
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(vec![0x01; 32]),
+            id_old.clone(),
+            "tel:+15550001111".into(),
+        );
+        assert!(messenger.is_self_handle("tel:+1 (555) 000-1111"));
+        assert!(messenger.is_self_handle("+15550001111"));
+
+        let cached_same = DeviceTarget {
+            participant: "tel:+15550001111".into(),
+            push_token: tok.clone(),
+            session_token: vec![1],
+            identity: id_old.public_identity(),
+            ngm: None,
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let key = (TOPIC_MADRID.to_owned(), tok.clone());
+        messenger.peer_cache.insert(key.clone(), cached_same);
+        messenger.peer_cache_ts.insert(key.clone(), Instant::now());
+
+        let mut known = HashMap::new();
+        known.insert(
+            tok.clone(),
+            DeviceTarget {
+                participant: "mailto:alias@example.com".into(),
+                push_token: tok.clone(),
+                session_token: vec![1],
+                identity: id_old.public_identity(),
+                ngm: None,
+                tetra: None,
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+        );
+        let _ = messenger.poll_messages_with_signer(Duration::ZERO, &known, None);
+        let entry = messenger.peer_cache.get(&key).unwrap();
+        assert!(Messenger::device_matches_sender_uri(
+            entry,
+            "tel:+15550001111"
+        ));
+        assert!(Messenger::device_matches_sender_uri(
+            entry,
+            "mailto:alias@example.com"
+        ));
+
+        // Now simulate key rotation in peer_cache; passing stale `known` must NOT overwrite it.
+        messenger.peer_cache.insert(
+            key.clone(),
+            DeviceTarget {
+                participant: "tel:+15550001111".into(),
+                push_token: tok.clone(),
+                session_token: vec![2],
+                identity: id_new.public_identity(),
+                ngm: None,
+                tetra: None,
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+        );
+        let _ = messenger.poll_messages_with_signer(Duration::ZERO, &known, None);
+        let after = messenger.peer_cache.get(&key).unwrap();
+        assert_eq!(after.identity, id_new.public_identity());
+        assert!(after.linked_uris.is_empty());
     }
 }
