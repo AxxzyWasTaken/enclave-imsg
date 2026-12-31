@@ -1267,8 +1267,13 @@ pub fn authorize_get(
     Ok(parsed)
 }
 
-/// Strict allowlist of HTTP request headers forwarded from an MMCS
-/// `AuthorizeGetResponse` container descriptor on container `GET` requests.
+/// Allowlist of HTTP request headers forwarded from an MMCS `AuthorizeGetResponse`
+/// container descriptor on container `GET` requests.
+///
+/// Enforces ASCII alphanumeric + `-` token syntax, explicitly rejects
+/// hop-by-hop, ambient-auth, and forwarding headers, and permits standard safe
+/// GET headers plus Apple and cloud-storage (`x-apple-*`, `x-mme-*`, `x-amz-*`,
+/// `x-goog-*`, `x-ms-*`) container authentication headers.
 fn is_allowed_container_get_header(name: &str) -> bool {
     if name.is_empty()
         || !name
@@ -1278,26 +1283,51 @@ fn is_allowed_container_get_header(name: &str) -> bool {
         return false;
     }
     let lower = name.to_ascii_lowercase();
-    matches!(
+    if matches!(
+        lower.as_str(),
+        "cookie"
+            | "set-cookie"
+            | "host"
+            | "forwarded"
+            | "via"
+            | "origin"
+            | "referer"
+            | "connection"
+            | "keep-alive"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "content-length"
+            | "expect"
+    ) || lower.starts_with("proxy-")
+        || lower.starts_with("x-forwarded-")
+    {
+        return false;
+    }
+    if matches!(
         lower.as_str(),
         "accept"
+            | "accept-encoding"
+            | "accept-language"
             | "authorization"
+            | "cache-control"
+            | "content-md5"
+            | "content-type"
             | "date"
+            | "if-match"
+            | "if-modified-since"
+            | "if-none-match"
+            | "if-range"
+            | "if-unmodified-since"
             | "range"
-            | "x-amz-content-sha256"
-            | "x-amz-date"
-            | "x-amz-security-token"
-            | "x-apple-mmcs-auth"
-            | "x-apple-mmcs-dataclass"
-            | "x-apple-mmcs-plist-sha256"
-            | "x-apple-mmcs-plist-version"
-            | "x-apple-mmcs-proto-version"
-            | "x-apple-mme-dsid"
-            | "x-apple-request-uuid"
-            | "x-goog-date"
-            | "x-ms-date"
-            | "x-ms-version"
-    )
+            | "x-dsid"
+    ) {
+        return true;
+    }
+    ["x-apple-", "x-mme-", "x-amz-", "x-goog-", "x-ms-"]
+        .iter()
+        .any(|prefix| lower.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()))
 }
 
 /// Bounded LRU cache for MMCS chunk containers during attachment assembly.
@@ -1364,18 +1394,27 @@ fn fetch_container_bytes(
             http_req.method
         );
     }
+    let mut forwarded_headers: Vec<(&str, &str)> = Vec::with_capacity(http_req.headers.len());
+    for h in &http_req.headers {
+        if !is_allowed_container_get_header(&h.name) {
+            log::warn!("MMCS container GET: dropped disallowed header {:?}", h.name);
+        } else if h.value.chars().any(|c| c.is_control()) {
+            log::warn!(
+                "MMCS container GET: dropped header {:?} containing control characters",
+                h.name
+            );
+        } else {
+            forwarded_headers.push((h.name.as_str(), h.value.as_str()));
+        }
+    }
     let resp = call_with_retry("MMCS container GET", || {
         // Always force GET regardless of response-supplied HttpRequest.method.
         let mut req = agent.get(&url);
         if let Some(ua) = user_agent {
             req = req.set("User-Agent", ua);
         }
-        for h in &http_req.headers {
-            if is_allowed_container_get_header(&h.name)
-                && !h.value.chars().any(|c| c.is_control())
-            {
-                req = req.set(&h.name, &h.value);
-            }
+        for &(name, value) in &forwarded_headers {
+            req = req.set(name, value);
         }
         if !container.auth_part1.is_empty() || !container.auth_part2.is_empty() {
             let auth = if container.auth_part2.is_empty() {
@@ -2553,6 +2592,75 @@ mod tests {
     }
 
     #[test]
+    fn container_get_header_allowlist_covers_apple_and_cloud_headers_and_blocks_dangerous() {
+        for allowed in [
+            "Accept",
+            "Accept-Encoding",
+            "Accept-Language",
+            "Authorization",
+            "Cache-Control",
+            "Content-MD5",
+            "Content-Type",
+            "Date",
+            "If-Match",
+            "If-Modified-Since",
+            "If-None-Match",
+            "If-Range",
+            "If-Unmodified-Since",
+            "Range",
+            "X-DSID",
+            "X-Apple-mmcs-Auth",
+            "X-Apple-Request-Signature",
+            "X-MMe-Client-Info",
+            "X-Amz-Request-Payer",
+            "X-Goog-Api-Version",
+            "X-Ms-Client-Request-Id",
+        ] {
+            assert!(
+                is_allowed_container_get_header(allowed),
+                "expected container GET header to be allowed: {allowed:?}"
+            );
+        }
+
+        for blocked in [
+            "",
+            "Cookie",
+            "Set-Cookie",
+            "Host",
+            "Proxy-Authorization",
+            "Proxy-Connection",
+            "X-Forwarded-For",
+            "X-Forwarded-Host",
+            "Forwarded",
+            "Via",
+            "Origin",
+            "Referer",
+            "Connection",
+            "Keep-Alive",
+            "Transfer-Encoding",
+            "TE",
+            "Trailer",
+            "Upgrade",
+            "Content-Length",
+            "Expect",
+            "X-Evil-Header",
+            "X-Apple-",
+            "X-MMe-",
+            "X-Amz-",
+            "X-Goog-",
+            "X-Ms-",
+            "X-Apple-Bad Header",
+            "X-Apple-Bad:Header",
+            "X-Apple-Bad\r\nHeader",
+        ] {
+            assert!(
+                !is_allowed_container_get_header(blocked),
+                "expected container GET header to be blocked: {blocked:?}"
+            );
+        }
+    }
+
+    #[test]
     fn fetch_container_bytes_forces_get_and_enforces_header_allowlist_and_bounds() {
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
@@ -2564,7 +2672,7 @@ mod tests {
         let cap_srv = Arc::clone(&captured_req);
 
         let srv = std::thread::spawn(move || {
-            // Request 1: crafted POST + disallowed headers -> must arrive as GET with only allowlisted headers.
+            // Request 1: crafted DELETE + mixed headers -> must arrive as GET with only allowed headers.
             let (mut s1, _) = listener.accept().unwrap();
             let mut buf = [0u8; 4096];
             let n = s1.read(&mut buf).unwrap_or(0);
@@ -2592,8 +2700,44 @@ mod tests {
                         value: "bytes=0-9".into(),
                     },
                     mmcs_proto::http_request::Header {
+                        name: "Authorization".into(),
+                        value: "AWS4-HMAC-SHA256 Credential=test".into(),
+                    },
+                    mmcs_proto::http_request::Header {
+                        name: "X-Apple-mmcs-Auth".into(),
+                        value: "sig-hex token-val".into(),
+                    },
+                    mmcs_proto::http_request::Header {
+                        name: "X-Apple-Request-Signature".into(),
+                        value: "sig-abc".into(),
+                    },
+                    mmcs_proto::http_request::Header {
+                        name: "X-MMe-Client-Info".into(),
+                        value: "<MacBookPro18,1>".into(),
+                    },
+                    mmcs_proto::http_request::Header {
+                        name: "X-Amz-Request-Payer".into(),
+                        value: "requester".into(),
+                    },
+                    mmcs_proto::http_request::Header {
+                        name: "X-Goog-Api-Version".into(),
+                        value: "2".into(),
+                    },
+                    mmcs_proto::http_request::Header {
+                        name: "X-Ms-Client-Request-Id".into(),
+                        value: "req-123".into(),
+                    },
+                    mmcs_proto::http_request::Header {
                         name: "Cookie".into(),
                         value: "session=stolen".into(),
+                    },
+                    mmcs_proto::http_request::Header {
+                        name: "Host".into(),
+                        value: "evil.example".into(),
+                    },
+                    mmcs_proto::http_request::Header {
+                        name: "Proxy-Authorization".into(),
+                        value: "Basic c3RvbGVu".into(),
                     },
                     mmcs_proto::http_request::Header {
                         name: "X-Evil-Header".into(),
@@ -2622,7 +2766,16 @@ mod tests {
         );
         let lower_req = raw_req.to_ascii_lowercase();
         assert!(lower_req.contains("range: bytes=0-9"));
+        assert!(lower_req.contains("authorization: aws4-hmac-sha256 credential=test"));
+        assert!(lower_req.contains("x-apple-mmcs-auth: sig-hex token-val"));
+        assert!(lower_req.contains("x-apple-request-signature: sig-abc"));
+        assert!(lower_req.contains("x-mme-client-info: <macbookpro18,1>"));
+        assert!(lower_req.contains("x-amz-request-payer: requester"));
+        assert!(lower_req.contains("x-goog-api-version: 2"));
+        assert!(lower_req.contains("x-ms-client-request-id: req-123"));
         assert!(!lower_req.contains("cookie:"));
+        assert!(!lower_req.contains("evil.example"));
+        assert!(!lower_req.contains("proxy-authorization:"));
         assert!(!lower_req.contains("x-evil-header:"));
         assert!(!lower_req.contains("x-forwarded-for:"));
 
